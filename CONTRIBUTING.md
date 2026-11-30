@@ -222,7 +222,7 @@ metrics-server/
 ├── pkg/
 │   ├── metric/         # Wire format
 │   ├── processor/      # Sockets, parsing, registry, HTTP server
-│   └── pusher/         # Push-mode export to vmagent
+│   └── pusher/         # Push-mode export: text format or remote write
 └── test/e2e/           # End-to-end tests in Docker
 ```
 

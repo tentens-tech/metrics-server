@@ -9,6 +9,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Push-mode: periodic push to vmagent `/api/v1/import/prometheus` with a final flush on shutdown.
+- Push-mode to Prometheus and other remote write receivers (VictoriaMetrics, Mimir, Thanos Receive) with
+  Prometheus remote write 1.0, and to the Pushgateway with the text format.
+- `-push-format` flag (`auto`, `text`, `remote-write`). The default `auto` uses remote write when the `-vmagent-url`
+  path ends with `/api/v1/write` (also `/api/v1/push`, `/api/v1/receive`, `/api/prom/push`) and the text format
+  otherwise, so existing vmagent setups are unchanged. `-vmagent-url` keeps its name and default.
 - `-uds-mode` flag to set the permission bits of the socket files (default `0777`, unchanged behaviour).
 - `/health` endpoint, which returns 503 during the shutdown delay.
 - Multi-arch container image on `ghcr.io/tentens-tech/metrics-server`, signed with cosign, with SBOM and provenance.

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/tentens-tech/metrics-server/pkg/pusher"
 )
 
 // maxLabelsFileSize bounds how much of -extra-labels-file-path is read.
@@ -36,6 +38,7 @@ var (
 	vmagentURL          string
 	vmagentPushInterval time.Duration
 	vmagentPushTimeout  time.Duration
+	pushFormat          pusher.Format
 	pushMode            bool
 	labelsFilePath      string
 	pyroscopeURL        string
@@ -57,7 +60,7 @@ func InitFlags() {
 // the resulting configuration. It can be called repeatedly with fresh
 // FlagSets.
 func ParseFlags(fs *flag.FlagSet, args []string) error {
-	var extraLabelsFlag string
+	var extraLabelsFlag, pushFormatFlag string
 	extraLabels = make(map[string]string, 10)
 	fs.BoolVar(&debug, "debug", false, "enable debug log level")
 	fs.BoolVar(&metricCleanUp, "metric-clean-up", false, "enable clean up metric via metric-ttl time after creation")
@@ -69,6 +72,8 @@ func ParseFlags(fs *flag.FlagSet, args []string) error {
 	fs.StringVar(&vmagentURL, "vmagent-url", "http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus", "vmagent ingestion endpoint (push-mode only)")
 	fs.DurationVar(&vmagentPushInterval, "vmagent-push-interval", 15*time.Second, "interval between push-mode exports to vmagent")
 	fs.DurationVar(&vmagentPushTimeout, "vmagent-push-timeout", 5*time.Second, "HTTP timeout for push-mode exports to vmagent")
+	fs.StringVar(&pushFormatFlag, "push-format", string(pusher.FormatAuto),
+		"push-mode payload format: auto (remote-write when the -vmagent-url path ends with /api/v1/write, text otherwise), text (Prometheus text format, vmagent import, Pushgateway) or remote-write (Prometheus remote write 1.0)")
 	fs.StringVar(&extraLabelsFlag, "extra-labels", "", "coma separated metrics extra labels (extra-labels=label1:value2,label2:value2)")
 	fs.StringVar(&labelsFilePath, "extra-labels-file-path", "", "read file with key=value labels (same as the java properties format)")
 	fs.StringVar(&pyroscopeURL, "pyroscope-url", "", "pyroscope profiler address, e.g http://localhost:4040")
@@ -84,6 +89,10 @@ func ParseFlags(fs *flag.FlagSet, args []string) error {
 	}
 	udsMode = os.FileMode(mode)
 	udsModeParsed = true
+
+	if pushFormat, err = pusher.ParseFormat(pushFormatFlag); err != nil {
+		return fmt.Errorf("invalid -push-format: %w", err)
+	}
 
 	pushMode = remote != ""
 	if pushMode {

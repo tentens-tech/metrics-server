@@ -13,12 +13,22 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/klauspost/compress/snappy"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 )
 
+// userAgent is sent with every push.
+const userAgent = "metrics-server"
+
+// VmagentPusher periodically pushes the metrics of a Gatherer to a push URL in
+// the text exposition format (vmagent import, Pushgateway) or as Prometheus
+// remote write 1.0 (Prometheus, VictoriaMetrics, Mimir, Thanos, ...).
 type VmagentPusher struct {
 	url      string
+	format   Format
+	now      func() time.Time
 	client   *http.Client
 	gatherer prometheus.Gatherer
 	interval time.Duration
@@ -34,12 +44,26 @@ type VmagentPusher struct {
 	bytes    prometheus.Histogram
 }
 
-func NewVmagentPusher(url string, interval, timeout time.Duration, gatherer prometheus.Gatherer) *VmagentPusher {
+// Option configures a VmagentPusher.
+type Option func(*VmagentPusher)
+
+// WithFormat sets the push format. FormatAuto is resolved against the URL
+// with ResolveFormat. The default is FormatText.
+func WithFormat(f Format) Option {
+	return func(p *VmagentPusher) { p.format = f }
+}
+
+// NewVmagentPusher returns a pusher that POSTs the metrics of gatherer to url
+// every interval. By default it uses the text exposition format, see
+// WithFormat.
+func NewVmagentPusher(url string, interval, timeout time.Duration, gatherer prometheus.Gatherer, opts ...Option) *VmagentPusher {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &VmagentPusher{
 		ctx:      ctx,
 		cancel:   cancel,
 		url:      url,
+		format:   FormatText,
+		now:      time.Now,
 		client:   &http.Client{Timeout: timeout},
 		gatherer: gatherer,
 		interval: interval,
@@ -60,7 +84,16 @@ func NewVmagentPusher(url string, interval, timeout time.Duration, gatherer prom
 			Buckets: prometheus.ExponentialBuckets(256, 4, 8),
 		}),
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	p.format = ResolveFormat(p.format, url)
 	return p
+}
+
+// Format returns the wire format used for pushes; never FormatAuto.
+func (p *VmagentPusher) Format() Format {
+	return p.format
 }
 
 // Flush performs a single synchronous push. Intended for the shutdown path.
@@ -84,25 +117,29 @@ func (p *VmagentPusher) pushOnce(ctx context.Context) error {
 	if len(mfs) == 0 {
 		return nil
 	}
-	var buf bytes.Buffer
-	enc := expfmt.NewEncoder(&buf, expfmt.NewFormat(expfmt.TypeTextPlain))
-	for _, mf := range mfs {
-		if err := enc.Encode(mf); err != nil {
-			p.pushes.WithLabelValues("error_encode").Inc()
-			log.Errorf("vmagent push: encode failed: %v", err)
-			return fmt.Errorf("%w: %v", errEncode, err)
-		}
+	body, err := p.encode(mfs)
+	if err != nil {
+		p.pushes.WithLabelValues("error_encode").Inc()
+		log.Errorf("vmagent push: encode failed: %v", err)
+		return fmt.Errorf("%w: %v", errEncode, err)
 	}
 
-	payloadSize := buf.Len()
+	payloadSize := len(body)
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(body))
 	if err != nil {
 		p.pushes.WithLabelValues("error_transport").Inc()
 		log.Warnf("vmagent push: build request failed: %v", err)
 		return err
 	}
-	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("User-Agent", userAgent)
+	if p.format == FormatRemoteWrite {
+		req.Header.Set("Content-Type", remoteWriteContentType)
+		req.Header.Set("Content-Encoding", remoteWriteEncoding)
+		req.Header.Set("X-Prometheus-Remote-Write-Version", remoteWriteVersion)
+	} else {
+		req.Header.Set("Content-Type", "text/plain")
+	}
 
 	resp, err := p.client.Do(req) // #nosec G704 -- the URL is an operator supplied flag
 	p.duration.Observe(time.Since(start).Seconds())
@@ -128,6 +165,26 @@ func (p *VmagentPusher) pushOnce(ctx context.Context) error {
 		p.pushes.WithLabelValues("success").Inc()
 		return nil
 	}
+}
+
+// encode serialises mfs in the configured format. Remote write payloads are
+// snappy block compressed.
+func (p *VmagentPusher) encode(mfs []*dto.MetricFamily) ([]byte, error) {
+	if p.format == FormatRemoteWrite {
+		raw, err := encodeRemoteWrite(mfs, p.now().UnixMilli())
+		if err != nil {
+			return nil, err
+		}
+		return snappy.Encode(nil, raw), nil
+	}
+	var buf bytes.Buffer
+	enc := expfmt.NewEncoder(&buf, expfmt.NewFormat(expfmt.TypeTextPlain))
+	for _, mf := range mfs {
+		if err := enc.Encode(mf); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
 }
 
 // Run drives periodic pushes until Stop is called. Intended as `go p.Run()`.

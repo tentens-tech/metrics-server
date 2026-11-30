@@ -22,7 +22,9 @@ network access to pull base images. It works on Linux and on Docker Desktop for 
 What it does:
 
 1. Builds the image from [`deployment/docker/Dockerfile`](../deployment/docker/Dockerfile) (`metrics-server:e2e`) and a
-   tools image ([`e2e/tools.Dockerfile`](e2e/tools.Dockerfile): `socat`, `curl` and the fake vmagent).
+   tools image ([`e2e/tools.Dockerfile`](e2e/tools.Dockerfile): `socat`, `curl` and the fake vmagent). The `prometheus`
+   and `pushgateway` suites also pull `prom/prometheus` and `prom/pushgateway`, pinned by digest in `run.sh`
+   (`PROM_IMG`, `PGW_IMG`; Dependabot does not update them).
 2. For every case starts the server like in production (read-only root filesystem, non-root, `--cap-drop ALL`,
    `no-new-privileges`) together with a *tools* container. The tools container stands for the application: it shares the
    network namespace and the socket volume with the server, writes events with `socat` and reads `/metrics` with `curl`,
@@ -44,7 +46,9 @@ Sockets live in **named volumes**: Unix sockets don't work in bind mounts on Doc
 | `malformed` | garbage, invalid and truncated JSON, binary data, empty and huge lines, unknown `op`: the server keeps running and processes the next valid event |
 | `shutdown` | SIGTERM with `-shutdown-delay` (`/health` is 503 meanwhile), exit code 0, sockets removed; SIGINT |
 | `restart` | a stale socket left by a SIGKILL does not stop the next start |
-| `push` | push mode (`-remote`, `-vmagent-url`) against a fake vmagent: payload content (counter, gauge, histogram, extra labels, help/type), POST path and content type, repeated pushes, no `/metrics` in push mode, final flush on SIGTERM, a vmagent that rejects pushes |
+| `push` | push mode (`-remote`, `-vmagent-url`) against a fake vmagent: payload content (counter, gauge, histogram, extra labels, help/type), POST path and content type, repeated pushes, no `/metrics` in push mode, explicit `-push-format=text` and `remote-write`, an invalid `-push-format`, final flush on SIGTERM, a vmagent that rejects pushes |
+| `prometheus` | push mode with remote write into a real Prometheus (`--web.enable-remote-write-receiver`), checked with PromQL over the HTTP API: counter, gauge, histogram buckets/sum/count and `histogram_quantile`, extra labels, self-metrics, later pushes update the series, final flush on SIGTERM, `-push-format=text` rejected with 4xx without stopping the server |
+| `pushgateway` | push mode with the text format into a real Pushgateway (`/metrics/job/e2e`): counter, gauge, histogram and extra labels in the job group, no failed pushes |
 
 ### Environment
 
@@ -60,8 +64,8 @@ A failed check prints the regular expression that was expected and the lines the
 ### The fake vmagent
 
 [`e2e/fake/main.go`](e2e/fake/main.go) is a small Go program built into the tools image. It accepts
-`POST /api/v1/import/prometheus` like vmagent and records the requests (method, path, content type, body):
-`GET /posts` returns them, `GET /count` counts them, `POST /reset` clears them, `-fail-first N` rejects the first N
+`POST /api/v1/import/prometheus` like vmagent and records the requests (method, path, content type, body; a remote
+write push is recorded with its binary body): `GET /posts` returns them, `GET /count` counts them, `POST /reset` clears them, `-fail-first N` rejects the first N
 pushes with 503.
 
 ### Adding a case

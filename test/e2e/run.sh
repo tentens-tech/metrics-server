@@ -15,6 +15,10 @@
 # it shares the socket volume and the network namespace of the server and
 # writes metrics with socat. Sockets live in named volumes, because Unix
 # sockets don't work in bind mounts on Docker Desktop for macOS.
+#
+# Checks pass single-quoted commands to eval on purpose (SC2016), and helpers
+# defined inside suites are only called through check/waitcheck (SC2317, SC2329).
+# shellcheck disable=SC2016,SC2317,SC2329
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -22,7 +26,15 @@ E2E=$REPO/test/e2e
 IMG=${E2E_IMAGE:-metrics-server:e2e}
 TIMG=metrics-server-e2e-tools:latest
 LOGDIR=${E2E_LOGDIR:-$E2E/.logs}
-SUITES=(image pull histograms labels pool malformed shutdown restart push)
+SUITES=(image pull histograms labels pool malformed shutdown restart push prometheus pushgateway)
+
+# Third-party images used as push targets, pinned by digest. Dependabot does not
+# scan this script, so they only change on purpose. To update, resolve the new
+# digests with
+#   docker buildx imagetools inspect prom/prometheus:<version>
+#   docker buildx imagetools inspect prom/pushgateway:<version>
+PROM_IMG=prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+PGW_IMG=prom/pushgateway:v1.11.5@sha256:bf6442633f6129d3e3f9861fa14c77bc012d74b33a1dd213d7b458b89ce3cc5d
 
 # Unique prefix, so concurrent runs don't collide
 RUN=ms-e2e-$$
@@ -426,7 +438,27 @@ suite_push() {
   n2=$(fcount)
   check "pushes repeat on the interval ($n1 -> $n2)" eval "[ $n2 -gt $n1 ]"
   check "server logs the push mode" has_log 'Push-mode enabled'
+  check "-push-format=auto picks text for the vmagent import path" has_log 'format text (-push-format=auto)'
   finish
+
+  # explicit formats
+  "${fcurl[@]}" -X POST localhost:8429/reset
+  start push-text -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s -push-format text
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  send $sock '{"name":"e2e_text_total","op":"inc","value":4}'
+  waitcheck "-push-format=text: metric is pushed as text" 15 fhas '^e2e_text_total 4$'
+  check "-push-format=text: text/plain content type" fhas '^### POST 1 POST /api/v1/import/prometheus content-type=text/plain$'
+  check "-push-format=text is logged" has_log 'format text (-push-format=text)'
+  finish
+  "${fcurl[@]}" -X POST localhost:8429/reset
+  start push-rw -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s -push-format remote-write
+  waitcheck "-push-format=remote-write: protobuf is pushed to any path" 15 \
+    eval 'fposts | grep -a "^### POST 1 POST /api/v1/import/prometheus content-type=application/x-protobuf$"'
+  check "-push-format=remote-write is logged" has_log 'format remote-write (-push-format=remote-write)'
+  finish
+  check "an invalid -push-format stops the start with a clear error" eval \
+    "{ docker run --rm $IMG -remote=enabled -push-format=json 2>&1 || true; } | grep -F 'invalid -push-format' | grep -F 'want one of auto, text, remote-write'"
+  check "an invalid -push-format exits non-zero" eval "! docker run --rm $IMG -remote=enabled -push-format=json >/dev/null 2>&1"
 
   # the final flush on SIGTERM delivers metrics that the interval has not pushed yet
   "${fcurl[@]}" -X POST localhost:8429/reset
@@ -456,6 +488,104 @@ suite_push() {
   docker rm -f "$fake" >/dev/null 2>&1 || true
 }
 
+suite_prometheus() {
+  # push mode against a real Prometheus with the remote write receiver; the
+  # default -push-format=auto picks remote write for the /api/v1/write path
+  local prom=$RUN-prom
+  docker run -d --name "$prom" --network "$NET" --label e2e.run="$RUN" \
+    --tmpfs /prometheus:mode=1777 "$PROM_IMG" \
+    --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
+    --web.enable-remote-write-receiver >/dev/null
+  local url=http://$prom:9090/api/v1/write
+  # pq <promql>: the /api/v1/query response for an instant query
+  pq() { tools curl -sfG "http://$prom:9090/api/v1/query" --data-urlencode "query=$1"; }
+  # pval <promql> <value>: the query has a sample with exactly this value
+  pval() { pq "$1" | grep -F -- "\"$2\"]"; }
+  # pempty <promql>: the query has no result
+  pempty() { pq "$1" | grep -F '"result":[]'; }
+
+  start prometheus -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s -extra-labels env:e2e
+  local sock=/run/metrics-server/metric-server.sock
+  waitcheck "Prometheus is ready" 60 tools curl -sf "http://$prom:9090/-/ready"
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  check "-push-format=auto picks remote write for /api/v1/write" has_log 'format remote-write (-push-format=auto)'
+  send $sock '{"name":"e2e_rw_total","help":"Pushed.","labels":{"job":"cron"},"op":"inc","value":2}'
+  send $sock '{"name":"e2e_rw_total","labels":{"job":"cron"},"op":"inc","value":3}'
+  send $sock '{"name":"e2e_rw_gauge","labels":{"job":"cron"},"op":"set","value":-3.5}'
+  send $sock '{"name":"e2e_rw_hist","labels":{"job":"cron"},"op":"obs","bucket_custom":[1,10,100],"value":5}'
+  send $sock '{"name":"e2e_rw_hist","labels":{"job":"cron"},"op":"obs","value":50}'
+  waitcheck "counter arrives with its deltas summed and the extra labels" 20 \
+    pval 'e2e_rw_total{env="e2e",job="cron"}' 5
+  waitcheck "gauge arrives" 10 pval 'e2e_rw_gauge{env="e2e",job="cron"}' -3.5
+  waitcheck "histogram bucket le=1" 10 pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="1"}' 0
+  check "histogram bucket le=10" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="10"}' 1
+  check "histogram bucket le=100" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="100"}' 2
+  check "histogram bucket le=+Inf" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="+Inf"}' 2
+  check "histogram sum" pval 'e2e_rw_hist_sum{env="e2e",job="cron"}' 55
+  check "histogram count" pval 'e2e_rw_hist_count{env="e2e",job="cron"}' 2
+  check "histogram_quantile works on the pushed buckets" pval 'histogram_quantile(0.5, e2e_rw_hist_bucket)' 10
+  check "exactly 4 bucket series" eval "pq 'count(e2e_rw_hist_bucket)' | grep -F '\"4\"]'"
+  waitcheck "self-metrics arrive" 10 eval "! pempty 'metrics_server_vmagent_push_total{result=\"success\"} > 0'"
+  # later pushes carry newer timestamps and update the series
+  send $sock '{"name":"e2e_rw_total","labels":{"job":"cron"},"op":"inc","value":1}'
+  waitcheck "a later push updates the counter" 15 pval 'e2e_rw_total{env="e2e",job="cron"}' 6
+  check "pushes are not rejected" eval '! has_log "client error"'
+  finish
+
+  # the final flush on SIGTERM reaches Prometheus
+  start prometheus-flush -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1h
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  send $sock '{"name":"e2e_rw_flush_total","op":"inc","value":7}'
+  sleep 1
+  check "nothing is pushed before the interval" pempty e2e_rw_flush_total
+  # the tools container shares the network of the server, query from another one
+  local qcur=$CUR
+  docker kill -s TERM "$CUR" >/dev/null
+  waitcheck "exits" 15 stopped
+  check "exit code 0" exit_code 0
+  CUR=$RUN-prometheus-q
+  docker run -d --name "$CUR-tools" --network "$NET" --label e2e.run="$RUN" "$TIMG" sleep 3600 >/dev/null
+  waitcheck "final flush on SIGTERM delivers the metric" 15 pval e2e_rw_flush_total 7
+  docker rm -f "$CUR-tools" >/dev/null 2>&1 || true
+  CUR=$qcur
+  finish
+
+  # -push-format=text overrides auto: Prometheus rejects the text format, the
+  # server logs it and keeps running
+  start prometheus-text -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s -push-format text
+  waitcheck "-push-format=text: Prometheus rejects the push, it is logged" 20 has_log 'vmagent push: client error 4'
+  check "-push-format=text: server keeps running" running
+  finish
+  docker rm -f "$prom" >/dev/null 2>&1 || true
+}
+
+suite_pushgateway() {
+  # the text format POSTed to a Pushgateway grouping key URL
+  local pgw=$RUN-pgw
+  docker run -d --name "$pgw" --network "$NET" --label e2e.run="$RUN" "$PGW_IMG" >/dev/null
+  pgmetrics() { tools curl -sf "http://$pgw:9091/metrics"; }
+  pghas()     { pgmetrics | grep -E -- "$1"; }
+
+  start pushgateway -- -remote=enabled -vmagent-url "http://$pgw:9091/metrics/job/e2e" \
+    -vmagent-push-interval 1s -extra-labels env:e2e
+  local sock=/run/metrics-server/metric-server.sock
+  waitcheck "Pushgateway is ready" 30 tools curl -sf "http://$pgw:9091/-/ready"
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  check "-push-format=auto picks text for the Pushgateway" has_log 'format text (-push-format=auto)'
+  send $sock '{"name":"e2e_pgw_total","labels":{"kind":"cron"},"op":"inc","value":5}'
+  send $sock '{"name":"e2e_pgw_gauge","labels":{"kind":"cron"},"op":"set","value":42}'
+  send $sock '{"name":"e2e_pgw_hist","labels":{"kind":"cron"},"op":"obs","bucket_custom":[1,10],"value":5}'
+  waitcheck "counter is in the job group with the extra labels" 20 \
+    pghas '^e2e_pgw_total\{env="e2e",instance="",job="e2e",kind="cron"\} 5$'
+  check "gauge" pghas '^e2e_pgw_gauge\{env="e2e",instance="",job="e2e",kind="cron"\} 42$'
+  check "histogram bucket" pghas '^e2e_pgw_hist_bucket\{env="e2e",instance="",job="e2e",kind="cron",le="10"\} 1$'
+  check "push time of the group" pghas '^push_time_seconds\{instance="",job="e2e"\} '
+  check "no failed pushes in the group" pghas '^push_failure_time_seconds\{instance="",job="e2e"\} 0$'
+  check "pushes are not rejected" eval '! has_log "client error"'
+  finish
+  docker rm -f "$pgw" >/dev/null 2>&1 || true
+}
+
 # ---------------------------------------------------------------- main
 
 if [ "${1:-}" = -l ]; then printf '%s\n' "${SUITES[@]}"; exit 0; fi
@@ -476,6 +606,15 @@ if [ -z "${E2E_NO_BUILD:-}" ]; then
   docker build -q -f "$E2E/tools.Dockerfile" -t "$TIMG" "$E2E" >/dev/null
 fi
 docker network create "$NET" >/dev/null
+
+# pull the third-party images up front, so their download time does not count
+# against the waits of the suites
+for s in "${SELECTED[@]}"; do
+  case $s in
+    prometheus)  docker pull -q "$PROM_IMG" >/dev/null ;;
+    pushgateway) docker pull -q "$PGW_IMG" >/dev/null ;;
+  esac
+done
 
 for SUITE in "${SELECTED[@]}"; do
   echo "== $SUITE"

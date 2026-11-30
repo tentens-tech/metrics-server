@@ -40,6 +40,9 @@ spec:
                 - -uds=/run/metrics-server/metric-server.sock
                 - -remote=enabled
                 - -vmagent-url=http://vmagent.monitoring.svc:8429/api/v1/import/prometheus
+                # Or push to Prometheus started with --web.enable-remote-write-receiver;
+                # -push-format=auto picks remote write for the /api/v1/write path:
+                # - -vmagent-url=http://prometheus.monitoring.svc:9090/api/v1/write
                 - -vmagent-push-interval=15s
                 - -vmagent-push-timeout=5s
                 # Pushed series have no scrape target, so identify the job.

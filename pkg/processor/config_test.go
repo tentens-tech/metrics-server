@@ -6,10 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/tentens-tech/metrics-server/pkg/pusher"
 )
 
 func parse(t *testing.T, args ...string) error {
@@ -39,6 +42,9 @@ func TestParseFlags_Defaults(t *testing.T) {
 	if vmagentURL != "http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus" {
 		t.Errorf("vmagent-url default changed: %q", vmagentURL)
 	}
+	if pushFormat != pusher.FormatAuto {
+		t.Errorf("push-format default = %q, want auto", pushFormat)
+	}
 	if metricTTL != 24*time.Hour || shutdownDelay != 0 {
 		t.Error("ttl/shutdown defaults wrong")
 	}
@@ -55,14 +61,16 @@ func TestParseFlags_AllFlags(t *testing.T) {
 	err := parse(t,
 		"-debug", "-metric-clean-up", "-socket=:1234", "-uds=/tmp/a.sock", "-uds-pool=/tmp/b,/tmp/c",
 		"-uds-mode=0660", "-remote=yes", "-vmagent-url=http://x/y", "-vmagent-push-interval=2s",
-		"-vmagent-push-timeout=3s", "-pyroscope-url=http://p", "-shutdown-delay=4s", "-metric-ttl=5m")
+		"-vmagent-push-timeout=3s", "-pyroscope-url=http://p", "-shutdown-delay=4s", "-metric-ttl=5m",
+		"-push-format=remote-write")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !debug || !metricCleanUp || !pushMode || socket != ":1234" || uds != "/tmp/a.sock" ||
 		udsPool != "/tmp/b,/tmp/c" || udsMode != 0o660 || vmagentURL != "http://x/y" ||
 		vmagentPushInterval != 2*time.Second || vmagentPushTimeout != 3*time.Second ||
-		pyroscopeURL != "http://p" || shutdownDelay != 4*time.Second || metricTTL != 5*time.Minute {
+		pyroscopeURL != "http://p" || shutdownDelay != 4*time.Second || metricTTL != 5*time.Minute ||
+		pushFormat != pusher.FormatRemoteWrite {
 		t.Error("flag values not applied")
 	}
 	if log.GetLevel() != log.DebugLevel {
@@ -80,6 +88,8 @@ func TestParseFlags_Errors(t *testing.T) {
 		{"bad uds mode text", []string{"-uds-mode=zz"}},
 		{"uds mode not octal", []string{"-uds-mode=999"}},
 		{"uds mode above 0777", []string{"-uds-mode=1777"}},
+		{"unknown push format", []string{"-push-format=protobuf"}},
+		{"empty push format", []string{"-push-format="}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,5 +207,14 @@ func TestParseFlags_MissingLabelsFileDoesNotHang(t *testing.T) {
 func TestLoadLabelsFile_Errors(t *testing.T) {
 	if err := loadLabelsFile(t.TempDir(), map[string]string{}); err == nil {
 		t.Error("reading a directory should fail")
+	}
+}
+
+func TestParseFlags_PushFormatError(t *testing.T) {
+	resetGlobals(t)
+	err := parse(t, "-push-format=json")
+	if err == nil || !strings.Contains(err.Error(), "-push-format") ||
+		!strings.Contains(err.Error(), "auto, text, remote-write") {
+		t.Errorf("err = %v, want a message naming the flag and the valid values", err)
 	}
 }

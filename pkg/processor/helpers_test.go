@@ -27,6 +27,7 @@ func TestMain(m *testing.M) {
 func resetGlobals(t *testing.T) {
 	t.Helper()
 	savedParsed := udsModeParsed
+	savedPushFormat := pushFormat
 	saved := struct {
 		debug, metricCleanUp, pushMode                bool
 		ready                                         bool
@@ -45,6 +46,7 @@ func resetGlobals(t *testing.T) {
 		extraLabels, exitFunc,
 	}
 	t.Cleanup(func() {
+		pushFormat = savedPushFormat
 		debug, metricCleanUp, pushMode = saved.debug, saved.metricCleanUp, saved.pushMode
 		ready.Store(saved.ready)
 		socket, uds, udsPool, udsModeFlag, remote = saved.socket, saved.uds, saved.udsPool, saved.udsModeFlag, saved.remote

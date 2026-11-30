@@ -242,14 +242,16 @@ func start() (*App, error) {
 
 	if pushMode {
 		if vmagentURL != "" {
-			app.pusher = pusher.NewVmagentPusher(vmagentURL, vmagentPushInterval, vmagentPushTimeout, app.gatherer())
+			app.pusher = pusher.NewVmagentPusher(vmagentURL, vmagentPushInterval, vmagentPushTimeout, app.gatherer(),
+				pusher.WithFormat(pushFormat))
 			for _, c := range app.pusher.Collectors() {
 				if err := app.registerer().Register(c); err != nil {
 					log.Warnf("register pusher collector: %v", err)
 				}
 			}
 			go app.pusher.Run()
-			log.Printf("Push-mode enabled: exporting to %s every %s", vmagentURL, vmagentPushInterval)
+			log.Printf("Push-mode enabled: exporting to %s every %s, format %s (-push-format=%s)",
+				vmagentURL, vmagentPushInterval, app.pusher.Format(), pushFormat)
 		} else {
 			log.Warnf("Push-mode enabled but -vmagent-url is empty; Prometheus metrics will not be exported")
 		}

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const importPath = "/api/v1/import/prometheus"
@@ -66,6 +67,10 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/posts", func(w http.ResponseWriter, _ *http.Request) {
+		// The recorded bodies are echoed back verbatim: serve them as plain
+		// text so a browser never renders them as HTML.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		mu.Lock()
 		defer mu.Unlock()
 		var b strings.Builder
@@ -91,5 +96,5 @@ func main() {
 	})
 
 	log.Printf("fake vmagent listens on %s", *addr)
-	log.Fatal((&http.Server{Addr: *addr, Handler: mux}).ListenAndServe())
+	log.Fatal((&http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
 }

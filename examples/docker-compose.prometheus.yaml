@@ -1,0 +1,52 @@
+# Push mode into Prometheus: metrics-server pushes with Prometheus remote write
+# to a Prometheus started with the remote write receiver, and a "producer"
+# writes metric events to the shared socket.
+#
+#   docker compose -f examples/docker-compose.prometheus.yaml up
+#   open http://localhost:9090/query?g0.expr=example_events_total
+#
+# -push-format defaults to auto, which picks remote write because the
+# -vmagent-url path ends with /api/v1/write. The socket lives in a named volume
+# (Unix sockets don't work in bind mounts on Docker Desktop for macOS).
+services:
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+    ports:
+      - "9090:9090"
+
+  metrics-server:
+    image: ghcr.io/tentens-tech/metrics-server:latest
+    command:
+      - -remote=enabled
+      - -vmagent-url=http://prometheus:9090/api/v1/write
+      - -vmagent-push-interval=5s
+      - -extra-labels=job:example,env:local
+    depends_on: [prometheus]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - socket:/run/metrics-server
+
+  producer:
+    image: alpine/socat:latest
+    depends_on: [metrics-server]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          printf '%s\n' \
+            '{"name":"example_events_total","help":"Events produced.","labels":{"source":"compose"},"op":"inc","value":1}' \
+            '{"name":"example_duration_ms","labels":{"source":"compose"},"op":"obs","bucket_custom":[10,50,100],"value":'"$$(date +%S)"'}' \
+            | socat -u - UNIX-CONNECT:/run/metrics-server/metric-server.sock
+          sleep 1
+        done
+    volumes:
+      - socket:/run/metrics-server
+
+volumes:
+  socket:

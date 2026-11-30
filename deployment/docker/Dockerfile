@@ -33,7 +33,7 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c86
 
 ARG VERSION=""
 LABEL org.opencontainers.image.title="metrics-server" \
-      org.opencontainers.image.description="Sidecar that turns newline-delimited JSON metrics from Unix domain sockets into Prometheus metrics (pull or push to vmagent)" \
+      org.opencontainers.image.description="Sidecar that turns newline-delimited JSON metrics from Unix domain sockets into Prometheus metrics (pull, or push to vmagent, Prometheus remote write or Pushgateway)" \
       org.opencontainers.image.source="https://github.com/tentens-tech/metrics-server" \
       org.opencontainers.image.url="https://github.com/tentens-tech/metrics-server" \
       org.opencontainers.image.licenses="Apache-2.0" \

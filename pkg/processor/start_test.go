@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tentens-tech/metrics-server/pkg/pusher"
 )
 
 func startArgs(t *testing.T, args ...string) (*App, error) {
@@ -90,6 +92,47 @@ func TestStart_PushMode(t *testing.T) {
 	})
 	if _, err := http.Get("http://" + addr + "/metrics"); err == nil {
 		t.Error("push mode must not start the HTTP server")
+	}
+}
+
+func TestStart_PushModeRemoteWrite(t *testing.T) {
+	var mu sync.Mutex
+	var gotCT, gotEnc string
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotCT, gotEnc, gotPath = r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"), r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	sock := sockPath(t, "rw.sock")
+	// the default -push-format=auto picks remote write for /api/v1/write
+	app, err := startArgs(t, "-uds="+sock, "-remote=1", "-vmagent-url="+srv.URL+"/api/v1/write",
+		"-vmagent-push-interval=20ms", "-vmagent-push-timeout=1s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.pusher == nil || app.pusher.Format() != pusher.FormatRemoteWrite {
+		t.Fatalf("pusher = %v, want remote-write", app.pusher)
+	}
+	waitFor(t, "remote write push", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotPath == "/api/v1/write" && gotCT == "application/x-protobuf" && gotEnc == "snappy"
+	})
+}
+
+func TestStart_PushModeTextOverride(t *testing.T) {
+	sock := sockPath(t, "text.sock")
+	app, err := startArgs(t, "-uds="+sock, "-remote=1", "-vmagent-url=http://127.0.0.1:1/api/v1/write",
+		"-push-format=text", "-vmagent-push-interval=1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.pusher == nil || app.pusher.Format() != pusher.FormatText {
+		t.Fatalf("pusher = %v, want text", app.pusher)
 	}
 }
 

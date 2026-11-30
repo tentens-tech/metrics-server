@@ -12,13 +12,16 @@
 Sidecar that bridges short-lived and non-Go applications (PHP, cron jobs, scripts) to Prometheus-compatible
 monitoring. It accepts newline-delimited JSON metric payloads over a Unix domain socket, accumulates Prometheus
 counters, gauges and histograms in memory, and either exposes them over HTTP for Prometheus or vmagent to scrape
-(pull-mode) or pushes them to vmagent over HTTP on a fixed interval (push-mode).
+(pull-mode) or pushes them over HTTP on a fixed interval (push-mode) to vmagent, to Prometheus and other
+remote write receivers, or to a Pushgateway.
 
 Two roles:
 
 - **Pull-mode** - sidecar in long-lived pods. Unix socket in, `:9099/metrics` out, scraped by Prometheus or vmagent.
 - **Push-mode** - sidecar in cron or batch pods that live too short to be scraped. Unix socket in, periodic HTTP POST
-  to vmagent's `/api/v1/import/prometheus` endpoint, and a final flush on shutdown.
+  to `-vmagent-url`, and a final flush on shutdown. The payload is the Prometheus text format (vmagent
+  `/api/v1/import/prometheus`, Pushgateway) or Prometheus remote write (Prometheus, VictoriaMetrics, Mimir, Thanos),
+  see [Push targets](#push-targets).
   Push-mode is enabled when `-remote` is set to any non-empty value (the value itself is ignored,
   the URL is read from `-vmagent-url`).
 
@@ -29,6 +32,7 @@ Two roles:
 - [Flags](#flags)
 - [Wire format](#wire-format)
 - [Modes](#modes)
+  - [Push targets](#push-targets)
 - [Self metrics](#self-metrics)
 - [Restrictions](#restrictions)
 - [Security](#security)
@@ -114,8 +118,12 @@ args:
   - -uds=/run/metrics-server/metric-server.sock
   - -remote=enabled
   - -vmagent-url=http://vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus
+  # or straight into Prometheus (started with --web.enable-remote-write-receiver):
+  # - -vmagent-url=http://prometheus.monitoring.svc.cluster.local:9090/api/v1/write
   - -vmagent-push-interval=15s
 ```
+
+A complete CronJob is in [examples/kubernetes/push-cronjob.yaml](examples/kubernetes/push-cronjob.yaml).
 
 ### From source
 
@@ -135,6 +143,9 @@ go run main.go -uds ./metric-server.sock -remote=enabled \
 echo '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}' | nc -U ./metric-server.sock -w 1
 # observe POSTs at the vmagent endpoint
 ```
+
+Push-mode into a local Prometheus: `docker compose -f examples/docker-compose.prometheus.yaml up`, see
+[Push targets](#push-targets).
 
 Sample payloads are in [client/metrics.json](client/metrics.json). Reference clients are
 [client/main.go](client/main.go) (Go) and [client/client.php](client/client.php) (PHP).
@@ -185,8 +196,10 @@ go install github.com/tentens-tech/metrics-server@latest
 -metric-ttl <duration>          TTL for cleanup (default 24h)
 -pyroscope-url <url>            Pyroscope endpoint (optional)
 -remote <any>                   push-mode toggle; any non-empty value enables push-mode
--vmagent-url <url>              vmagent push endpoint (push-mode only,
-                                default http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus)
+-vmagent-url <url>              push endpoint (push-mode only): vmagent, Prometheus remote write receiver
+                                or Pushgateway, see Push targets
+                                (default http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus)
+-push-format <format>           push payload format: auto, text or remote-write (default auto)
 -vmagent-push-interval <dur>    push period (default 15s)
 -vmagent-push-timeout <dur>     HTTP timeout per push (default 5s)
 ```
@@ -196,6 +209,9 @@ Notes:
 - `-extra-labels` and `-extra-labels-file-path` labels are added to every metric. In the file, one `key=value` per line.
 - `-metric-clean-up` removes a time series that has not been updated for `-metric-ttl`.
 - `-remote` is kept for compatibility: its value is ignored and any non-empty value enables push-mode.
+- `-vmagent-url` and the `-vmagent-push-*` flags keep their names for compatibility; they apply to every push target.
+- `-push-format=auto` uses remote write when the `-vmagent-url` path ends with `/api/v1/write` (also `/api/v1/push`,
+  `/api/v1/receive` and `/api/prom/push`), and the text format otherwise. An unknown value stops the start with an error.
 - `-shutdown-delay` makes `/health` return `503` while the process waits, so Kubernetes can stop routing before exit.
 - `-socket` is not used in push-mode: no HTTP listener is started.
 
@@ -246,7 +262,7 @@ When several are given, the first match wins: exponential range (`bucket_min` an
 | | Pull-mode | Push-mode |
 | --- | --- | --- |
 | Enabled by | default | `-remote=<any non-empty value>` |
-| Output | HTTP `GET :9099/metrics`, `GET /health` | HTTP POST to `-vmagent-url` every `-vmagent-push-interval` |
+| Output | HTTP `GET :9099/metrics`, `GET /health` | HTTP POST to `-vmagent-url` every `-vmagent-push-interval`, text format or remote write |
 | Best for | long-lived pods | cron jobs and short-lived pods |
 | On shutdown | stops after `-shutdown-delay` | stops the pusher and flushes the final batch |
 
@@ -255,6 +271,57 @@ removes its socket files and exits.
 
 Up to `1024` clients can be connected to the sockets at the same time, and a client may buffer up to 64 KiB
 of an unterminated JSON object. Malformed lines are logged and dropped, they do not stop the server.
+
+### Push targets
+
+`-push-format` selects the payload. With the default `auto` it follows from the path of `-vmagent-url`:
+
+| Target | `-vmagent-url` | Format picked by `auto` |
+| --- | --- | --- |
+| vmagent, VictoriaMetrics (import) | `http://vmagent:8429/api/v1/import/prometheus` | `text` |
+| Prometheus (remote write receiver) | `http://prometheus:9090/api/v1/write` | `remote-write` |
+| vmagent, VictoriaMetrics (remote write) | `http://vmagent:8429/api/v1/write` | `remote-write` |
+| Grafana Mimir, Cortex | `http://mimir:8080/api/v1/push` | `remote-write` |
+| Thanos Receive | `http://thanos-receive:19291/api/v1/receive` | `remote-write` |
+| Pushgateway | `http://pushgateway:9091/metrics/job/<job>` | `text` |
+
+- `text` POSTs the Prometheus text exposition format with `Content-Type: text/plain`.
+- `remote-write` POSTs a [Prometheus remote write 1.0](https://prometheus.io/docs/specs/prw/remote_write_spec/)
+  `WriteRequest`: snappy compressed protobuf with `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and
+  `X-Prometheus-Remote-Write-Version: 0.1.0`. Counters, gauges and untyped metrics become one series each, histograms
+  `_bucket` series (with `le`, including `+Inf`), `_sum` and `_count`. Every sample carries the push time, so a series
+  shows the value of the last push. The `HELP` and `TYPE` of each family are sent as metadata.
+- Set `-push-format` explicitly when the path does not tell, for example a remote write receiver behind a proxy path.
+
+vmagent (the default):
+
+```sh
+metrics-server -remote=enabled \
+  -vmagent-url=http://vmagent:8429/api/v1/import/prometheus
+```
+
+Prometheus 2.33 or newer, started with `--web.enable-remote-write-receiver`:
+
+```sh
+prometheus --config.file=prometheus.yml --web.enable-remote-write-receiver
+metrics-server -remote=enabled -extra-labels=job:report \
+  -vmagent-url=http://prometheus:9090/api/v1/write
+```
+
+[examples/docker-compose.prometheus.yaml](examples/docker-compose.prometheus.yaml) runs this setup locally.
+
+Pushgateway: the URL carries the grouping key, each push replaces the metrics of the group with the same names:
+
+```sh
+metrics-server -remote=enabled \
+  -vmagent-url=http://pushgateway:9091/metrics/job/report/instance/eu1
+```
+
+The Pushgateway keeps the last pushed values until the group is deleted, also after the job is gone.
+
+Pushed series have no scrape target, so they get no `job` and `instance` labels from the receiver (the Pushgateway adds
+the ones of the grouping key). Use `-extra-labels` to identify the source. A push answered with `4xx` or `5xx` is
+logged and counted in `metrics_server_vmagent_push_total{result}`, the next push sends the current values again.
 
 ## Self metrics
 
@@ -266,7 +333,7 @@ of an unterminated JSON object. Malformed lines are logged and dropped, they do 
 | `metrics_server_staled_clean_up_duration_seconds` | histogram | Duration of a clean-up run |
 | `metrics_server_vmagent_push_total{result}` | counter | Push attempts by outcome (push-mode) |
 | `metrics_server_vmagent_push_duration_seconds` | histogram | Duration of push HTTP calls (push-mode) |
-| `metrics_server_vmagent_push_bytes` | histogram | Size of push payloads (push-mode) |
+| `metrics_server_vmagent_push_bytes` | histogram | Size of push payloads (push-mode; compressed size for remote write) |
 
 ## Restrictions
 
