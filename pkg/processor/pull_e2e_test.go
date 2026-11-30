@@ -27,7 +27,9 @@ func TestPullModeEndToEnd(t *testing.T) {
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
 
+	resetGlobals(t)
 	app := &App{
+		stop:         make(chan struct{}),
 		RawData:      make(chan RawDataMessage, 16),
 		MetricBuffer: make(chan MetricBufferMessage, 16),
 		LocalMetric:  make(chan metric.Metric, 16),
@@ -36,16 +38,17 @@ func TestPullModeEndToEnd(t *testing.T) {
 	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec)
 	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec)
 	app.InitMetrics()
+	t.Cleanup(app.Close)
 
 	uds = udsPath
 	udsPool = ""
 	socket = fmt.Sprintf(":%d", port)
 
-	go app.RawDataParser()
-	go app.MetricParser()
-	go app.LocalMetricProcessor()
-	go app.CollectorUDSServer()
-	go app.MetricServer()
+	app.spawn(app.RawDataParser)
+	app.spawn(app.MetricParser)
+	app.spawn(app.LocalMetricProcessor)
+	app.spawn(app.CollectorUDSServer)
+	app.spawn(app.MetricServer)
 
 	// Wait for the UDS file to appear.
 	deadline := time.Now().Add(2 * time.Second)

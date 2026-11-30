@@ -34,7 +34,9 @@ func TestPushModeEndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	udsPath := filepath.Join(tmp, "push.sock")
 
+	resetGlobals(t)
 	app := &App{
+		stop:         make(chan struct{}),
 		RawData:      make(chan RawDataMessage, 16),
 		MetricBuffer: make(chan MetricBufferMessage, 16),
 		LocalMetric:  make(chan metric.Metric, 16),
@@ -43,18 +45,18 @@ func TestPushModeEndToEnd(t *testing.T) {
 	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec)
 	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec)
 	app.InitMetrics()
+	t.Cleanup(app.Close)
 
 	uds = udsPath
 	udsPool = ""
 
 	app.pusher = pusher.NewVmagentPusher(srv.URL, 50*time.Millisecond, 1*time.Second, prometheus.DefaultGatherer)
 	go app.pusher.Run()
-	defer app.pusher.Stop()
 
-	go app.RawDataParser()
-	go app.MetricParser()
-	go app.LocalMetricProcessor()
-	go app.CollectorUDSServer()
+	app.spawn(app.RawDataParser)
+	app.spawn(app.MetricParser)
+	app.spawn(app.LocalMetricProcessor)
+	app.spawn(app.CollectorUDSServer)
 
 	// Wait for the UDS file to appear.
 	deadline := time.Now().Add(2 * time.Second)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -24,6 +25,9 @@ type VmagentPusher struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+	started  atomic.Bool
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	pushes   *prometheus.CounterVec
 	duration prometheus.Histogram
@@ -31,7 +35,10 @@ type VmagentPusher struct {
 }
 
 func NewVmagentPusher(url string, interval, timeout time.Duration, gatherer prometheus.Gatherer) *VmagentPusher {
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &VmagentPusher{
+		ctx:      ctx,
+		cancel:   cancel,
 		url:      url,
 		client:   &http.Client{Timeout: timeout},
 		gatherer: gatherer,
@@ -60,6 +67,9 @@ func NewVmagentPusher(url string, interval, timeout time.Duration, gatherer prom
 func (p *VmagentPusher) Flush() error {
 	return p.pushOnce(context.Background())
 }
+
+// maxResponseDrain bounds how much of a vmagent response body is read.
+const maxResponseDrain = 1 << 20
 
 var errGather = errors.New("gather failed")
 var errEncode = errors.New("encode failed")
@@ -94,7 +104,7 @@ func (p *VmagentPusher) pushOnce(ctx context.Context) error {
 	}
 	req.Header.Set("Content-Type", "text/plain")
 
-	resp, err := p.client.Do(req)
+	resp, err := p.client.Do(req) // #nosec G704 -- the URL is an operator supplied flag
 	p.duration.Observe(time.Since(start).Seconds())
 	p.bytes.Observe(float64(payloadSize))
 	if err != nil {
@@ -102,8 +112,8 @@ func (p *VmagentPusher) pushOnce(ctx context.Context) error {
 		log.Warnf("vmagent push failed: %v", err)
 		return err
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrain))
 
 	switch {
 	case resp.StatusCode >= 500:
@@ -124,6 +134,7 @@ func (p *VmagentPusher) pushOnce(ctx context.Context) error {
 // Errors from each tick are logged inside pushOnce; this loop never returns
 // them.
 func (p *VmagentPusher) Run() {
+	p.started.Store(true)
 	defer close(p.done)
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
@@ -132,15 +143,21 @@ func (p *VmagentPusher) Run() {
 		case <-p.stop:
 			return
 		case <-ticker.C:
-			_ = p.pushOnce(context.Background())
+			_ = p.pushOnce(p.ctx)
 		}
 	}
 }
 
 // Stop signals Run to exit and waits for it to do so. Safe to call from multiple goroutines.
 func (p *VmagentPusher) Stop() {
-	p.stopOnce.Do(func() { close(p.stop) })
-	<-p.done
+	p.stopOnce.Do(func() {
+		close(p.stop)
+		p.cancel()
+	})
+	// If Run was never started there is nothing to wait for.
+	if p.started.Load() {
+		<-p.done
+	}
 }
 
 // Collectors returns the self-metrics maintained by the pusher so that

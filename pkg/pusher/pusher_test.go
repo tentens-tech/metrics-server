@@ -118,9 +118,9 @@ func TestPushOnce_NetworkError(t *testing.T) {
 }
 
 func TestPushOnce_GatherError(t *testing.T) {
-	called := false
+	var called atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
+		called.Store(true)
 	}))
 	defer srv.Close()
 
@@ -128,7 +128,7 @@ func TestPushOnce_GatherError(t *testing.T) {
 	if err := p.Flush(); err == nil {
 		t.Fatalf("Flush: expected error, got nil")
 	}
-	if called {
+	if called.Load() {
 		t.Errorf("HTTP handler called despite Gather error")
 	}
 	if got := testutil.ToFloat64(p.pushes.WithLabelValues("error_gather")); got != 1 {
@@ -186,9 +186,9 @@ func TestRunStopsOnSignal(t *testing.T) {
 }
 
 func TestFlush_AfterStop(t *testing.T) {
-	hits := 0
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits++
+		hits.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
@@ -202,8 +202,8 @@ func TestFlush_AfterStop(t *testing.T) {
 	if err := p.Flush(); err != nil {
 		t.Fatalf("Flush after Stop: %v", err)
 	}
-	if hits != 1 {
-		t.Errorf("expected 1 flush POST, got %d", hits)
+	if hits.Load() != 1 {
+		t.Errorf("expected 1 flush POST, got %d", hits.Load())
 	}
 }
 
@@ -234,6 +234,148 @@ func TestStop_ConcurrentCalls(t *testing.T) {
 		case <-done:
 		case <-time.After(500 * time.Millisecond):
 			t.Fatalf("concurrent Stop call %d did not return", i)
+		}
+	}
+}
+
+type emptyGatherer struct{}
+
+func (emptyGatherer) Gather() ([]*dto.MetricFamily, error) { return nil, nil }
+
+type badFamilyGatherer struct{}
+
+func (badFamilyGatherer) Gather() ([]*dto.MetricFamily, error) {
+	name := "bad"
+	typ := dto.MetricType(99)
+	return []*dto.MetricFamily{{Name: &name, Type: &typ, Metric: []*dto.Metric{{}}}}, nil
+}
+
+func TestPushOnce_NothingToPush(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	p := NewVmagentPusher(srv.URL, time.Hour, time.Second, emptyGatherer{})
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Error("empty gather must not POST")
+	}
+}
+
+func TestPushOnce_EncodeError(t *testing.T) {
+	p := NewVmagentPusher("http://127.0.0.1:1", time.Hour, time.Second, badFamilyGatherer{})
+	err := p.Flush()
+	if err == nil || !strings.Contains(err.Error(), "encode failed") {
+		t.Fatalf("err = %v", err)
+	}
+	if got := testutil.ToFloat64(p.pushes.WithLabelValues("error_encode")); got != 1 {
+		t.Errorf("error_encode = %v", got)
+	}
+}
+
+func TestPushOnce_InvalidURL(t *testing.T) {
+	p := NewVmagentPusher("http://[::1", time.Hour, time.Second, registryWithCounter(t))
+	if err := p.Flush(); err == nil {
+		t.Fatal("expected request build error")
+	}
+	if got := testutil.ToFloat64(p.pushes.WithLabelValues("error_transport")); got != 1 {
+		t.Errorf("error_transport = %v", got)
+	}
+}
+
+func TestPushOnce_StatusClasses(t *testing.T) {
+	tests := []struct {
+		code    int
+		wantErr bool
+		label   string
+	}{
+		{200, false, "success"},
+		{204, false, "success"},
+		{400, true, "error_4xx"},
+		{404, true, "error_4xx"},
+		{500, true, "error_5xx"},
+		{503, true, "error_5xx"},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(strings.Repeat("x", 4096)))
+			}))
+			defer srv.Close()
+			p := NewVmagentPusher(srv.URL, time.Hour, time.Second, registryWithCounter(t))
+			err := p.Flush()
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v", err)
+			}
+			if got := testutil.ToFloat64(p.pushes.WithLabelValues(tc.label)); got != 1 {
+				t.Errorf("%s = %v, want 1", tc.label, got)
+			}
+		})
+	}
+}
+
+func TestRun_PushesPeriodically(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	p := NewVmagentPusher(srv.URL, 10*time.Millisecond, time.Second, registryWithCounter(t))
+	go p.Run()
+	deadline := time.Now().Add(3 * time.Second)
+	for hits.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.Stop()
+	if hits.Load() < 3 {
+		t.Errorf("hits = %d, want >= 3", hits.Load())
+	}
+}
+
+func TestStop_WithoutRunDoesNotBlock(t *testing.T) {
+	p := NewVmagentPusher("http://127.0.0.1:1", time.Hour, time.Second, emptyGatherer{})
+	done := make(chan struct{})
+	go func() { p.Stop(); p.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop blocked although Run was never started")
+	}
+}
+
+func TestStop_CancelsInFlightPush(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	p := NewVmagentPusher(srv.URL, 10*time.Millisecond, 30*time.Second, registryWithCounter(t))
+	go p.Run()
+	time.Sleep(100 * time.Millisecond) // a push is now hanging
+	start := time.Now()
+	p.Stop()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Stop took %v; in-flight push was not cancelled", d)
+	}
+}
+
+func TestCollectors(t *testing.T) {
+	p := NewVmagentPusher("http://x", time.Hour, time.Second, emptyGatherer{})
+	reg := prometheus.NewRegistry()
+	cs := p.Collectors()
+	if len(cs) != 3 {
+		t.Fatalf("collectors = %d", len(cs))
+	}
+	for _, c := range cs {
+		if err := reg.Register(c); err != nil {
+			t.Error(err)
 		}
 	}
 }

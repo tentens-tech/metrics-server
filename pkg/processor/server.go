@@ -1,11 +1,12 @@
 package processor
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -14,60 +15,109 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (app *App) MetricServer() {
-	log.Printf("Expose metrics on http://0.0.0.0%v/metrics", socket)
+// HTTP server limits protecting the /metrics endpoint from slow clients.
+const (
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpWriteTimeout      = 60 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+	httpMaxHeaderBytes    = 64 << 10
+)
+
+// exitFunc terminates the process; replaced in tests.
+var exitFunc = os.Exit
+
+func (app *App) httpHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		if ready {
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(app.registerer(), promhttp.HandlerFor(app.gatherer(), promhttp.HandlerOpts{})))
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if ready.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	})
-	handler := http.AllowQuerySemicolons(mux)
-	server := &http.Server{
-		Addr:    socket,
-		Handler: handler,
+	return http.AllowQuerySemicolons(mux)
+}
+
+func (app *App) newHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           app.httpHandler(),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
 	}
-	if err := server.ListenAndServe(); err != nil {
+}
+
+// serveHTTP serves /metrics and /health on addr until Close. It returns nil
+// after a clean shutdown.
+func (app *App) serveHTTP(addr string) error {
+	server := app.newHTTPServer(addr)
+	app.mu.Lock()
+	select {
+	case <-app.stop:
+		app.mu.Unlock()
+		return nil
+	default:
+	}
+	app.httpSrv = server
+	app.mu.Unlock()
+
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func (app *App) MetricServer() {
+	log.Printf("Expose metrics on http://0.0.0.0%v/metrics", socket)
+	if err := app.serveHTTP(socket); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
 }
 
 func (app *App) SignalHandler() {
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	handleSignals(signals)
+}
+
+func handleSignals(signals <-chan os.Signal) {
 	sig := <-signals
-	//close(signals)
 	log.Printf("Received signal: %v", sig)
 	GracefulShutdown(shutdownDelay)
 }
 
+// GracefulShutdown marks the app not ready, waits shutdownDelay, flushes the
+// pusher, removes the socket files and exits the process.
 func GracefulShutdown(shutdownDelay time.Duration) {
-	ready = false
+	ready.Store(false)
 	log.Printf("Shutting down")
 	time.Sleep(shutdownDelay)
 
-	if runningApp != nil && runningApp.pusher != nil {
-		runningApp.pusher.Stop()
-		if err := runningApp.pusher.Flush(); err != nil {
+	if app := runningApp.Load(); app != nil && app.pusher != nil {
+		app.pusher.Stop()
+		if err := app.pusher.Flush(); err != nil {
 			log.Warnf("final flush to vmagent failed: %v; metrics for this run may be lost", err)
 		}
 	}
 
-	var udsList []string
-	if udsPool != "" {
-		udsList = strings.Split(udsPool, ",")
+	// Closing our own listeners unlinks exactly the socket files this process
+	// created; paths that were never ours are left untouched.
+	if app := runningApp.Load(); app != nil {
+		app.Close()
 	}
-	udsList = append(udsList, uds)
-	for _, udsPath := range udsList {
-		err := os.Remove(udsPath)
-		if err != nil {
-			log.Errorf("Cannot delete uds file %v", err)
-		}
-	}
-	os.Exit(0)
+	exitFunc(0)
+}
+
+// shutdownHTTP gracefully stops srv within the given timeout.
+func shutdownHTTP(srv *http.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return srv.Shutdown(ctx)
 }
 
 func Pyroscope() {
@@ -76,11 +126,11 @@ func Pyroscope() {
 	runtime.SetMutexProfileFraction(5)
 	runtime.SetBlockProfileRate(5)
 
-	pyroscope.Start(pyroscope.Config{
+	_, err := pyroscope.Start(pyroscope.Config{
 		ApplicationName: "metrics-server",
 
 		// replace this with the address of pyroscope server
-		ServerAddress: pyroscopeUrl,
+		ServerAddress: pyroscopeURL,
 
 		// you can disable logging by setting this to nil
 		Logger: pyroscope.StandardLogger,
@@ -107,4 +157,7 @@ func Pyroscope() {
 			pyroscope.ProfileBlockDuration,
 		},
 	})
+	if err != nil {
+		log.Warnf("pyroscope start failed: %v", err)
+	}
 }

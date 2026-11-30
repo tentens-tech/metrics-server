@@ -2,6 +2,8 @@ module github.com/tentens-tech/metrics-server
 
 go 1.26.0
 
+toolchain go1.26.11
+
 require (
 	github.com/grafana/pyroscope-go v1.5.0
 	github.com/prometheus/client_golang v1.25.0

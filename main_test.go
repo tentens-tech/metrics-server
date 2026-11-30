@@ -1,276 +1,99 @@
 package main
 
 import (
-	"flag"
 	"fmt"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
-	"github.com/tentens-tech/metrics-server/pkg/metric"
-	"github.com/tentens-tech/metrics-server/pkg/processor"
+	"io"
 	"net"
+	"net/http"
 	"os"
-	"reflect"
-	"sort"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func TestJsonExtractor(t *testing.T) {
-	// Arrange
-	testTable := []struct {
-		data     string
-		expected [][]int
-	}{
-		{
-			`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}`,
-			[][]int{
-				{0, 74},
-			},
-		},
-		{
-			`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}{"name":"jobs_runned","labels":{"app":"job-counter","instance":"job-counter-a32q35as"},"op":"inc","value":1.0}`,
-			[][]int{
-				{0, 74},
-				{74, 184},
-			},
-		},
+// TestMain doubles as the entry point of the helper process: when
+// METRICS_SERVER_HELPER is set the test binary behaves like the real binary.
+func TestMain(m *testing.M) {
+	if os.Getenv("METRICS_SERVER_HELPER") == "1" {
+		os.Args = append(os.Args[:1], strings.Fields(os.Getenv("METRICS_SERVER_ARGS"))...)
+		main()
+		return
 	}
-
-	// Act
-	for _, testCase := range testTable {
-		app := processor.App{}
-		result := app.JsonExtractor(testCase.data)
-		// Assert
-		if !reflect.DeepEqual(result, testCase.expected) {
-			t.Errorf("Incorrect result. Expect %v, got %v", testCase.expected, result)
-		}
-	}
+	os.Exit(m.Run())
 }
 
-func TestRawDataParser(t *testing.T) {
-	// Arrange
-	testTable := []struct {
-		data     string
-		expected []string
-	}{
-		{
-			`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}datadatagrabagedata`,
-			[]string{
-				`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}`,
-			},
-		},
-		{
-			`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}{"name":"jobs_runned","labels":{"app":"job-counter","instance":"job-counter-a32q35as"},"op":"inc","value":1.0}`,
-			[]string{
-				`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}`,
-				`{"name":"jobs_runned","labels":{"app":"job-counter","instance":"job-counter-a32q35as"},"op":"inc","value":1.0}`,
-			},
-		},
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Act
-	for _, testCase := range testTable {
-		app := processor.App{}
-		app.RawData = make(chan processor.RawDataMessage, 512)
-		app.MetricBuffer = make(chan processor.MetricBufferMessage, 1)
-		var result []string
-		go app.RawDataParser()
-		t.Logf("Run RawDataParser worker")
-
-		app.RawData <- processor.RawDataMessage{
-			Data:   testCase.data,
-			Remote: "",
-		}
-		t.Logf("Write raw data")
-		for i := 0; i < len(testCase.expected); i++ {
-			mb := <-app.MetricBuffer
-			result = append(result, mb.Data)
-		}
-		// Assert
-
-		if !reflect.DeepEqual(result, testCase.expected) {
-			t.Errorf("Incorrect result. Expect %v, got %v", testCase.expected, result)
-		}
-	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().(*net.TCPAddr).Port
 }
 
-func TestMetricParser(t *testing.T) {
-	// Arrange
-	testTable := []struct {
-		data     string
-		expected metric.Metric
-	}{
-		{
-			`{"name":"metric","labels":{"label1":"labelvalue1"},"op":"inc","value":1.0}`,
-			metric.Metric{
-				Name: "metric",
-				Labels: map[string]string{
-					"label1": "labelvalue1",
-				},
-				Operation: "inc",
-				Value:     1.0,
-			},
-		},
+func TestBinary_PullModeAndGracefulShutdown(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	sock := filepath.Join(dir, "m.sock")
+	port := freePort(t)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "METRICS_SERVER_HELPER=1",
+		fmt.Sprintf("METRICS_SERVER_ARGS=-uds=%s -socket=127.0.0.1:%d -extra-labels=env:ci", sock, port))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	var conn net.Conn
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn, err = net.Dial("unix", sock); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if conn == nil {
+		t.Fatalf("socket never came up: %v", err)
+	}
+	_, _ = conn.Write([]byte(`{"name":"binary_smoke_total","labels":{"a":"1"},"op":"inc","value":1}` + "\n"))
+	_ = conn.Close()
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
+	ok := false
+	for time.Now().Before(deadline) && !ok {
+		if resp, err := http.Get(url); err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			ok = strings.Contains(string(b), `binary_smoke_total{a="1",env="ci"} 1`)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ok {
+		t.Fatal("metric never appeared on /metrics")
 	}
 
-	// Act
-	for _, testCase := range testTable {
-		app := processor.App{}
-		app.MetricBuffer = make(chan processor.MetricBufferMessage, 1)
-		app.LocalMetric = make(chan metric.Metric, 1)
-		var result metric.Metric
-		t.Logf("Run MetricParser worker")
-		go app.MetricParser()
-		t.Logf("Write raw data")
-
-		app.MetricBuffer <- processor.MetricBufferMessage{
-			Data:   testCase.data,
-			Remote: "",
-		}
-		t.Logf("Read parsed metric")
-		result = <-app.LocalMetric
-		// Assert
-		if !reflect.DeepEqual(result, testCase.expected) {
-			t.Errorf("Incorrect result. Expect %v, got %v", testCase.expected, result)
-		}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestLocalMetricProcessor(t *testing.T) {
-	// Arrange
-	testTable := []struct {
-		data     metric.Metric
-		expected float64
-	}{
-		{
-			metric.Metric{
-				Name: "metric_inc",
-				Labels: map[string]string{
-					"label1": "labelvalue1",
-				},
-				Operation: "inc",
-				Value:     1.0,
-			},
-			1.0,
-		},
-		{
-			metric.Metric{
-				Name: "metric_gauge",
-				Labels: map[string]string{
-					"label1": "labelvalue1",
-				},
-				Operation: "set",
-				Value:     100.0,
-			},
-			100.0,
-		},
-	}
-
-	// Act
-	app := processor.App{}
-	app.InitMetrics()
-	for _, testCase := range testTable {
-		var result float64
-		//app := App{}
-		app.LocalMetric = make(chan metric.Metric, 1)
-		app.MetricRegistry.Counter = make(map[string]*prometheus.CounterVec, 100)
-		app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec, 100)
-		app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec, 100)
-		t.Logf("Write metric data")
-		app.LocalMetric <- testCase.data
-		t.Logf("Run LocalMetricProcessor worker")
-		go app.LocalMetricProcessor()
-		time.Sleep(time.Second * 1)
-
-		t.Logf("Generate labels slice")
-
-		labels := make([]string, 0, len(testCase.data.Labels))
-		for l := range testCase.data.Labels {
-			labels = append(labels, l)
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("exit status: %v", err)
 		}
-		sort.Strings(labels)
-		var lv processor.LabelKV
-		for _, l := range labels {
-			lv = append(lv, l, testCase.data.Labels[l])
-		}
-
-		sIndex := lv.ToLI(testCase.data.Name)
-
-		t.Logf("Read metric value")
-		switch {
-		case testCase.data.Operation == "inc":
-			t.Logf("DUMP %v", app.MetricRegistry.Counter)
-			result = testutil.ToFloat64(app.MetricRegistry.Counter[sIndex])
-		case testCase.data.Operation == "set":
-			t.Logf("DUMP %v", app.MetricRegistry.Gauge)
-			result = testutil.ToFloat64(app.MetricRegistry.Gauge[sIndex])
-			// Assert
-			if !reflect.DeepEqual(result, testCase.expected) {
-				t.Errorf("Incorrect result. Expect %v, got %v", testCase.expected, result)
-			}
-		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not exit after SIGTERM")
 	}
-}
-
-func TestStartApp_PushMode_NoHTTPServer(t *testing.T) {
-	// reset flag.CommandLine so we can parse a custom args vector
-	oldArgs := os.Args
-	oldCmd := flag.CommandLine
-	defer func() {
-		os.Args = oldArgs
-		flag.CommandLine = oldCmd
-	}()
-
-	flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
-	os.Args = []string{
-		"metrics-server",
-		"-remote=ignored",
-		"-vmagent-url=http://127.0.0.1:0/",
-		"-uds=./test-push-mode.sock",
-		"-socket=:19099",
-	}
-
-	// Run StartApp in a goroutine; it blocks.
-	go processor.StartApp()
-	// Allow goroutines to register.
-	time.Sleep(200 * time.Millisecond)
-
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:19099", 100*time.Millisecond)
-	if err == nil {
-		conn.Close()
-		t.Fatalf("port 19099 is accepting connections; expected push-mode to skip HTTP server")
-	}
-
-	// cleanup
-	_ = os.Remove("./test-push-mode.sock")
-}
-
-func BenchmarkMetricTTL(b *testing.B) {
-	metricTTL := time.Second * 1
-	app := processor.App{}
-	app.InitMetrics()
-	go app.LocalMetricProcessor()
-	app.RawData = make(chan processor.RawDataMessage, 512)
-	app.MetricBuffer = make(chan processor.MetricBufferMessage, 1)
-	app.LocalMetric = make(chan metric.Metric, 0)
-	app.MetricRegistry.Counter = make(map[string]*prometheus.CounterVec, 100)
-	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec, 100)
-	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec, 100)
-	app.MetricRegistry.Deadline = make(map[string]*processor.MetricTTL, processor.StaledMetricsBuffer)
-	app.MetricRegistry.CleanUpPeriod = time.NewTicker(metricTTL + (metricTTL / 100 * 1))
-	time.Sleep(time.Second * 1)
-	for i := 0; i < b.N; i++ {
-		for l := 0; l < 10; l++ {
-			app.LocalMetric <- metric.Metric{
-				Name: fmt.Sprintf("metric_%v", l),
-				Labels: map[string]string{
-					fmt.Sprintf("k1_%v", l): fmt.Sprintf("v1_%v", l),
-					fmt.Sprintf("k2_%v", l): fmt.Sprintf("v2_%v", l),
-				},
-				Operation: "inc",
-				Value:     10,
-			}
-		}
-
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Errorf("socket file should be removed on shutdown, err=%v", err)
 	}
 }

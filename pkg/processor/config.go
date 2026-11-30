@@ -2,52 +2,88 @@ package processor
 
 import (
 	"bufio"
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
 
+// maxLabelsFileSize bounds how much of -extra-labels-file-path is read.
+const maxLabelsFileSize = 1 << 20
+
+// defaultUDSMode keeps the historical world-writable permission of the
+// collector sockets so that clients running under any uid can connect.
+const defaultUDSMode = "0777"
+
 var (
 	debug               bool
-	ready               bool
+	ready               atomic.Bool
 	metricCleanUp       bool
 	socket              string
 	uds                 string
 	udsPool             string
+	udsModeFlag         string
+	udsMode             os.FileMode
+	udsModeParsed       bool
 	remote              string
 	vmagentURL          string
 	vmagentPushInterval time.Duration
 	vmagentPushTimeout  time.Duration
 	pushMode            bool
 	labelsFilePath      string
-	pyroscopeUrl        string
+	pyroscopeURL        string
 	extraLabels         map[string]string
 	shutdownDelay       time.Duration
 	metricTTL           time.Duration
 )
 
+// InitFlags parses the process command line (flag.CommandLine, os.Args) and
+// fills the package configuration. The flag package exits the process on
+// errors, as before.
 func InitFlags() {
-	var extraLabelsflag string
+	if err := ParseFlags(flag.CommandLine, os.Args[1:]); err != nil {
+		log.Fatalf("invalid flags: %v", err)
+	}
+}
+
+// ParseFlags defines every command line flag on fs, parses args and applies
+// the resulting configuration. It can be called repeatedly with fresh
+// FlagSets.
+func ParseFlags(fs *flag.FlagSet, args []string) error {
+	var extraLabelsFlag string
 	extraLabels = make(map[string]string, 10)
-	flag.BoolVar(&debug, "debug", false, "enable debug log level")
-	flag.BoolVar(&metricCleanUp, "metric-clean-up", false, "enable clean up metric via metric-ttl time after creation")
-	flag.StringVar(&socket, "socket", MetricPort, "prometheus exporter tcp socket")
-	flag.StringVar(&uds, "uds", UDS, "path to collector unix domain socket file")
-	flag.StringVar(&udsPool, "uds-pool", "", "comma separated list of unix domain sockets")
-	flag.StringVar(&remote, "remote", "", "DEPRECATED: when set, enables push-mode. Value is ignored — push URL is taken from -vmagent-url")
-	flag.StringVar(&vmagentURL, "vmagent-url", "http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus", "vmagent ingestion endpoint (push-mode only)")
-	flag.DurationVar(&vmagentPushInterval, "vmagent-push-interval", 15*time.Second, "interval between push-mode exports to vmagent")
-	flag.DurationVar(&vmagentPushTimeout, "vmagent-push-timeout", 5*time.Second, "HTTP timeout for push-mode exports to vmagent")
-	flag.StringVar(&extraLabelsflag, "extra-labels", "", "coma separated metrics extra labels (extra-labels=label1:value2,label2:value2)")
-	flag.StringVar(&labelsFilePath, "extra-labels-file-path", "", "read file with key=value labels (same as the java properties format)")
-	flag.StringVar(&pyroscopeUrl, "pyroscope-url", "", "pyroscope profiler address, e.g http://localhost:4040")
-	flag.DurationVar(&shutdownDelay, "shutdown-delay", time.Second*0, "delay for graceful shutdown in case of kill signal or shutdown metric was received")
-	flag.DurationVar(&metricTTL, "metric-ttl", time.Hour*24, "enable metric clean up via specified amount of time from http endpoint")
-	flag.Parse()
+	fs.BoolVar(&debug, "debug", false, "enable debug log level")
+	fs.BoolVar(&metricCleanUp, "metric-clean-up", false, "enable clean up metric via metric-ttl time after creation")
+	fs.StringVar(&socket, "socket", MetricPort, "prometheus exporter tcp socket")
+	fs.StringVar(&uds, "uds", UDS, "path to collector unix domain socket file")
+	fs.StringVar(&udsPool, "uds-pool", "", "comma separated list of unix domain sockets")
+	fs.StringVar(&udsModeFlag, "uds-mode", defaultUDSMode, "octal permission bits of the unix domain socket files")
+	fs.StringVar(&remote, "remote", "", "DEPRECATED: when set, enables push-mode. Value is ignored — push URL is taken from -vmagent-url")
+	fs.StringVar(&vmagentURL, "vmagent-url", "http://vmagent-vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus", "vmagent ingestion endpoint (push-mode only)")
+	fs.DurationVar(&vmagentPushInterval, "vmagent-push-interval", 15*time.Second, "interval between push-mode exports to vmagent")
+	fs.DurationVar(&vmagentPushTimeout, "vmagent-push-timeout", 5*time.Second, "HTTP timeout for push-mode exports to vmagent")
+	fs.StringVar(&extraLabelsFlag, "extra-labels", "", "coma separated metrics extra labels (extra-labels=label1:value2,label2:value2)")
+	fs.StringVar(&labelsFilePath, "extra-labels-file-path", "", "read file with key=value labels (same as the java properties format)")
+	fs.StringVar(&pyroscopeURL, "pyroscope-url", "", "pyroscope profiler address, e.g http://localhost:4040")
+	fs.DurationVar(&shutdownDelay, "shutdown-delay", time.Second*0, "delay for graceful shutdown in case of kill signal or shutdown metric was received")
+	fs.DurationVar(&metricTTL, "metric-ttl", time.Hour*24, "enable metric clean up via specified amount of time from http endpoint")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	mode, err := strconv.ParseUint(udsModeFlag, 8, 32)
+	if err != nil || mode > 0o777 {
+		return fmt.Errorf("invalid -uds-mode %q: want octal permission bits such as 0660", udsModeFlag)
+	}
+	udsMode = os.FileMode(mode)
+	udsModeParsed = true
 
 	pushMode = remote != ""
 	if pushMode {
@@ -55,36 +91,13 @@ func InitFlags() {
 	}
 
 	if labelsFilePath != "" {
-		labelsFile, err := os.Open(labelsFilePath)
-		if err != nil {
-			log.Errorf("Cannot read the labels file %v", labelsFilePath)
-		}
-		defer labelsFile.Close()
-		reader := bufio.NewReader(labelsFile)
-		for {
-			var line string
-			line, err = reader.ReadString('\n')
-			if equal := strings.Index(line, "="); equal >= 0 {
-				if key := strings.TrimSpace(line[:equal]); len(key) > 0 {
-					value := ""
-					if len(line) > equal {
-						value = strings.TrimSpace(line[equal+1:])
-					}
-					extraLabels[key] = strings.Replace(value, "\"", "", -1)
-				}
-			}
-			if err == io.EOF {
-				break
-			}
+		if err := loadLabelsFile(labelsFilePath, extraLabels); err != nil {
+			log.Errorf("Cannot read the labels file %v: %v", labelsFilePath, err)
 		}
 	}
 
-	if len(extraLabelsflag) > 0 {
-		extraLabelsKV := strings.Split(extraLabelsflag, ",")
-		for _, kv := range extraLabelsKV {
-			v := strings.Split(kv, ":")
-			extraLabels[v[0]] = v[1]
-		}
+	if len(extraLabelsFlag) > 0 {
+		parseExtraLabels(extraLabelsFlag, extraLabels)
 		log.Debugf("[LABELS] %v\n", extraLabels)
 	}
 
@@ -92,5 +105,51 @@ func InitFlags() {
 		log.SetLevel(log.DebugLevel)
 	} else {
 		log.SetLevel(log.InfoLevel)
+	}
+	return nil
+}
+
+// parseExtraLabels parses "k1:v1,k2:v2" into dst. Malformed entries are
+// skipped with a warning instead of aborting the process.
+//
+// BEHAVIOUR CHANGE: only the first ':' separates key from value, so
+// "endpoint:host:8429" yields endpoint="host:8429". Previously the value was
+// truncated at the second colon (endpoint="host"), and an entry without a
+// colon crashed the process.
+func parseExtraLabels(s string, dst map[string]string) {
+	for _, kv := range strings.Split(s, ",") {
+		k, v, ok := strings.Cut(kv, ":")
+		if !ok || k == "" {
+			log.Warnf("Ignoring malformed extra label %q, want key:value", kv)
+			continue
+		}
+		dst[k] = v
+	}
+}
+
+// loadLabelsFile reads a Java-properties-like file (key=value per line) into
+// dst. Quotes are stripped from values.
+func loadLabelsFile(path string, dst map[string]string) error {
+	f, err := os.Open(path) // #nosec G304 -- path is an operator supplied flag
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	reader := bufio.NewReader(io.LimitReader(f, maxLabelsFileSize))
+	for {
+		line, err := reader.ReadString('\n')
+		if equal := strings.Index(line, "="); equal >= 0 {
+			if key := strings.TrimSpace(line[:equal]); len(key) > 0 {
+				value := strings.TrimSpace(line[equal+1:])
+				dst[key] = strings.ReplaceAll(value, "\"", "")
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
 	}
 }
