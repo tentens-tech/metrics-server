@@ -7,7 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	log "github.com/sirupsen/logrus"
 
-	"metrics-server/pkg/metric"
+	"github.com/tentens-tech/metrics-server/pkg/metric"
 )
 
 func (app *App) LocalMetricProcessor() {

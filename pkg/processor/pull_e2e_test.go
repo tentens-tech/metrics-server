@@ -12,7 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"metrics-server/pkg/metric"
+	"github.com/tentens-tech/metrics-server/pkg/metric"
 )
 
 func TestPullModeEndToEnd(t *testing.T) {

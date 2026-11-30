@@ -1,4 +1,4 @@
-module metrics-server
+module github.com/tentens-tech/metrics-server
 
 go 1.26.0
 

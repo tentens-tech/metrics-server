@@ -8,7 +8,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
-	"metrics-server/pkg/metric"
+	"github.com/tentens-tech/metrics-server/pkg/metric"
 )
 
 func (app *App) JsonExtractor(data string) [][]int {
