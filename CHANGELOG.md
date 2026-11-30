@@ -61,6 +61,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - File descriptor leak: accepted connections were never closed.
 - Startup hang on a missing `-extra-labels-file-path` file and a panic on a malformed `-extra-labels` entry.
 - Panics on `"labels": null` and invalid histogram bucket configurations.
+- Spaces around inline `-extra-labels` keys and values are trimmed, as in `-extra-labels-file-path`.
+- `metrics_server_processed_metrics_total` no longer counts dropped events.
 - Shutdown no longer removes a non-socket file at a configured socket path.
 - Events with a metric name that is already registered with other label keys (or type, or help) were dropped only the
   first time; later ones updated a collector that was never exported. Every such event is now dropped, counted and

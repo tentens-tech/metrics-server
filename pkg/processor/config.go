@@ -128,6 +128,8 @@ func ParseFlags(fs *flag.FlagSet, args []string) error {
 func parseExtraLabels(s string, dst map[string]string) {
 	for _, kv := range strings.Split(s, ",") {
 		k, v, ok := strings.Cut(kv, ":")
+		// Trim like loadLabelsFile does, so "a:1, b:2" gives the key "b".
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
 		if !ok || k == "" {
 			log.Warnf("Ignoring malformed extra label %q, want key:value", kv)
 			continue

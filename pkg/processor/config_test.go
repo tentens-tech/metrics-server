@@ -158,6 +158,8 @@ func TestParseExtraLabels(t *testing.T) {
 		{"empty key is skipped", ":v,a:1", map[string]string{"a": "1"}},
 		{"empty value allowed", "a:", map[string]string{"a": ""}},
 		{"later duplicate wins", "a:1,a:2", map[string]string{"a": "2"}},
+		{"spaces around keys and values are trimmed", " a : 1 , b:2 ", map[string]string{"a": "1", "b": "2"}},
+		{"blank key after trim is skipped", "  :v,a:1", map[string]string{"a": "1"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

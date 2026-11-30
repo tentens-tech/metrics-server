@@ -90,6 +90,28 @@ func TestProcessMetric_ProcessedCounter(t *testing.T) {
 	}
 }
 
+func TestProcessMetric_DroppedEventsAreNotCountedAsProcessed(t *testing.T) {
+	app, reg := newTestApp(t)
+	app.processMetric(metric.Metric{Name: "conflict", Labels: map[string]string{"a": "1"}, Operation: "inc", Value: 1})
+	dropped := []metric.Metric{
+		{Name: "conflict", Labels: map[string]string{"b": "1"}, Operation: "inc", Value: 1}, // registration conflict
+		{Name: "neg_total", Operation: "inc", Value: -1},                                    // invalid increment
+		{Name: "conflict", Labels: map[string]string{"c": "1"}, Operation: "set", Value: 1}, // conflict on gauge
+		{Name: "bad_hist", Operation: "obs", Value: 1, Factor: 0.5},                         // invalid buckets
+	}
+	for _, m := range dropped {
+		app.processMetric(m)
+	}
+	if got := value(t, reg, "metrics_server_processed_metrics_total", map[string]string{"type": "inc"}); got != 1 {
+		t.Errorf("processed{type=inc} = %v, want 1", got)
+	}
+	for _, typ := range []string{"set", "obs"} {
+		if find(t, reg, "metrics_server_processed_metrics_total", map[string]string{"type": typ}) != nil {
+			t.Errorf("dropped %s event was counted as processed", typ)
+		}
+	}
+}
+
 func TestProcessMetric_UnknownOperationWarns(t *testing.T) {
 	app, _ := newTestApp(t)
 	hook := captureLogs(t)

@@ -59,19 +59,23 @@ func (app *App) processMetric(m metric.Metric) {
 	sIndex := lv.ToLI(m.Name)
 	log.Debugf("[STORAGE INDEX]: %v\n", sIndex)
 	opLabel := m.Operation
+	applied := true
 	switch m.Operation {
 	case "inc":
-		app.ProcessCounter(sIndex, lv, labels, m)
+		applied = app.ProcessCounter(sIndex, lv, labels, m)
 	case "set":
-		app.ProcessGauge(sIndex, lv, labels, m)
+		applied = app.ProcessGauge(sIndex, lv, labels, m)
 	case "obs":
-		app.ProcessHistogram(sIndex, lv, labels, m)
+		applied = app.ProcessHistogram(sIndex, lv, labels, m)
 	default:
 		log.Warnf("Unknown metric format")
 		// Do not let clients create unbounded label values.
 		opLabel = "unknown"
 	}
-	app.processedMetrics.WithLabelValues(opLabel).Inc()
+	// Dropped events are counted in metrics_server_events_dropped_total only.
+	if applied {
+		app.processedMetrics.WithLabelValues(opLabel).Inc()
+	}
 }
 
 func (app *App) addDeadline(typ, name string, lv LabelKV) {
@@ -105,10 +109,12 @@ func registerVec[V prometheus.Collector](app *App, kind string, vec V, m metric.
 	return zero, false
 }
 
-func (app *App) ProcessCounter(sIndex string, lv LabelKV, labels []string, m metric.Metric) {
+// ProcessCounter applies m and reports whether it was applied; a dropped event
+// returns false.
+func (app *App) ProcessCounter(sIndex string, lv LabelKV, labels []string, m metric.Metric) bool {
 	if m.Value < 0 || math.IsNaN(m.Value) {
 		app.drop(DropInvalidValue, log.WarnLevel, "Counter metric %v %v ignored: value %v is not a valid increment", m.Name, m.Labels, m.Value)
-		return
+		return false
 	}
 	vec := app.MetricRegistry.Counter[sIndex]
 	if vec == nil {
@@ -119,7 +125,7 @@ func (app *App) ProcessCounter(sIndex string, lv LabelKV, labels []string, m met
 			Help: m.Help,
 		}, labels), m, labels)
 		if !ok {
-			return
+			return false
 		}
 		app.MetricRegistry.Counter[sIndex] = vec
 	} else {
@@ -127,9 +133,12 @@ func (app *App) ProcessCounter(sIndex string, lv LabelKV, labels []string, m met
 	}
 	vec.With(m.Labels).Add(m.Value)
 	app.addDeadline("inc", m.Name, lv)
+	return true
 }
 
-func (app *App) ProcessGauge(sIndex string, lv LabelKV, labels []string, m metric.Metric) {
+// ProcessGauge applies m and reports whether it was applied; a dropped event
+// returns false.
+func (app *App) ProcessGauge(sIndex string, lv LabelKV, labels []string, m metric.Metric) bool {
 	vec := app.MetricRegistry.Gauge[sIndex]
 	if vec == nil {
 		log.Printf("Init new gauge metric %v %v", m.Name, labels)
@@ -139,7 +148,7 @@ func (app *App) ProcessGauge(sIndex string, lv LabelKV, labels []string, m metri
 			Help: m.Help,
 		}, labels), m, labels)
 		if !ok {
-			return
+			return false
 		}
 		app.MetricRegistry.Gauge[sIndex] = vec
 	} else {
@@ -147,6 +156,7 @@ func (app *App) ProcessGauge(sIndex string, lv LabelKV, labels []string, m metri
 	}
 	vec.With(m.Labels).Set(m.Value)
 	app.addDeadline("set", m.Name, lv)
+	return true
 }
 
 // buildBuckets derives histogram buckets from the optional bucket fields of m.
@@ -212,14 +222,16 @@ func buildBuckets(m metric.Metric) ([]float64, error) {
 	return buckets, nil
 }
 
-func (app *App) ProcessHistogram(sIndex string, lv LabelKV, labels []string, m metric.Metric) {
+// ProcessHistogram applies m and reports whether it was applied; a dropped event
+// returns false.
+func (app *App) ProcessHistogram(sIndex string, lv LabelKV, labels []string, m metric.Metric) bool {
 	vec := app.MetricRegistry.Histogram[sIndex]
 	if vec == nil {
 		log.Printf("Init new histogram metric %v %v", m.Name, labels)
 		buckets, err := buildBuckets(m)
 		if err != nil {
 			app.drop(DropInvalidBuckets, log.ErrorLevel, "Histogram metric %v %v dropped: %v", m.Name, m.Labels, err)
-			return
+			return false
 		}
 		var ok bool
 		vec, ok = registerVec(app, "histogram", prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -228,7 +240,7 @@ func (app *App) ProcessHistogram(sIndex string, lv LabelKV, labels []string, m m
 			Buckets: buckets,
 		}, labels), m, labels)
 		if !ok {
-			return
+			return false
 		}
 		app.MetricRegistry.Histogram[sIndex] = vec
 	} else {
@@ -236,4 +248,5 @@ func (app *App) ProcessHistogram(sIndex string, lv LabelKV, labels []string, m m
 	}
 	vec.With(m.Labels).Observe(m.Value)
 	app.addDeadline("obs", m.Name, lv)
+	return true
 }
