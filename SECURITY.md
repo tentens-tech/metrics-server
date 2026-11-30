@@ -123,7 +123,7 @@ They expose all metrics the application sends.
 1. **Dependency Scanning**: Dependabot and dependency review keep dependencies up to date
 2. **Code Review**: All changes require code review before merging
 3. **Security Testing**: Include security-focused tests for new features
-4. **Static Analysis**: golangci-lint (with gosec), govulncheck, CodeQL, Trivy and zizmor run as part of CI
+4. **Static Analysis**: golangci-lint (with gosec), govulncheck, CodeQL and Trivy run as part of CI
 
 ## Security Updates
 

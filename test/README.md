@@ -47,7 +47,7 @@ Sockets live in **named volumes**: Unix sockets don't work in bind mounts on Doc
 | `shutdown` | SIGTERM with `-shutdown-delay` (`/health` is 503 meanwhile), exit code 0, sockets removed; SIGINT |
 | `restart` | a stale socket left by a SIGKILL does not stop the next start |
 | `push` | push mode (`-remote`, `-vmagent-url`) against a fake vmagent: payload content (counter, gauge, histogram, extra labels, help/type), POST path and content type, repeated pushes, no `/metrics` in push mode, explicit `-push-format=text` and `remote-write`, an invalid `-push-format`, final flush on SIGTERM, a vmagent that rejects pushes |
-| `prometheus` | push mode with remote write into a real Prometheus (`--web.enable-remote-write-receiver`), checked with PromQL over the HTTP API: counter, gauge, histogram buckets/sum/count and `histogram_quantile`, extra labels, self-metrics, later pushes update the series, final flush on SIGTERM, `-push-format=text` rejected with 4xx without stopping the server |
+| `prometheus` | push mode with remote write into a real Prometheus (`--web.enable-remote-write-receiver`), checked with PromQL over the HTTP API: counter, gauge, histogram buckets/sum/count and `histogram_quantile`, extra labels, self-metrics, later pushes update the series, a series removed by `-metric-clean-up` ends at once (stale marker), final flush on SIGTERM, `-push-format=text` rejected with 4xx without stopping the server |
 | `pushgateway` | push mode with the text format into a real Pushgateway (`/metrics/job/e2e`): counter, gauge, histogram and extra labels in the job group, no failed pushes |
 
 ### Environment

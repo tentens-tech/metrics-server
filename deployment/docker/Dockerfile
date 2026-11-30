@@ -11,6 +11,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc0
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG GOPROXY=https://proxy.golang.org
+# Version reported in the User-Agent of remote write pushes, see the LABEL below
+ARG VERSION=dev
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -18,7 +20,9 @@ RUN go mod download && go mod verify
 COPY main.go ./
 COPY pkg ./pkg
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/metrics-server .
+    go build -trimpath \
+      -ldflags="-s -w -X github.com/tentens-tech/metrics-server/pkg/pusher.Version=${VERSION}" \
+      -o /out/metrics-server .
 
 # Directory for the default Unix domain socket. distroless has no shell and
 # WORKDIR would create it root-owned, so it is prepared here and copied with

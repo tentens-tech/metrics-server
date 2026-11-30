@@ -107,7 +107,7 @@ jobs:
             name="metrics-server_${RELEASE_TAG}_linux_${arch}"
             mkdir -p "build/$name"
             CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
-              -ldflags "-s -w" \
+              -ldflags "-s -w -X github.com/tentens-tech/metrics-server/pkg/pusher.Version=${RELEASE_TAG}" \
               -o "build/$name/metrics-server" .
             cp LICENSE README.md "build/$name/"
             tar -C "build/$name" -czf "dist/$name.tar.gz" metrics-server LICENSE README.md

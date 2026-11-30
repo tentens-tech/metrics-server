@@ -501,8 +501,12 @@ suite_prometheus() {
   pq() { tools curl -sfG "http://$prom:9090/api/v1/query" --data-urlencode "query=$1"; }
   # pval <promql> <value>: the query has a sample with exactly this value
   pval() { pq "$1" | grep -F -- "\"$2\"]"; }
-  # pempty <promql>: the query has no result
-  pempty() { pq "$1" | grep -F '"result":[]'; }
+  # pok <promql>: the query succeeds; prints the response
+  pok() { local r; r=$(pq "$1") && grep -F '"status":"success"' <<<"$r"; }
+  # pempty <promql>: the query succeeds and has no result
+  pempty() { pok "$1" | grep -F '"result":[]'; }
+  # pnonempty <promql>: the query succeeds and has a result
+  pnonempty() { local r; r=$(pok "$1") && ! grep -qF '"result":[]' <<<"$r"; }
 
   start prometheus -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s -extra-labels env:e2e
   local sock=/run/metrics-server/metric-server.sock
@@ -525,7 +529,8 @@ suite_prometheus() {
   check "histogram count" pval 'e2e_rw_hist_count{env="e2e",job="cron"}' 2
   check "histogram_quantile works on the pushed buckets" pval 'histogram_quantile(0.5, e2e_rw_hist_bucket)' 10
   check "exactly 4 bucket series" eval "pq 'count(e2e_rw_hist_bucket)' | grep -F '\"4\"]'"
-  waitcheck "self-metrics arrive" 10 eval "! pempty 'metrics_server_vmagent_push_total{result=\"success\"} > 0'"
+  waitcheck "self-metrics arrive" 10 pnonempty 'metrics_server_vmagent_push_total{result="success"} > 0'
+  check "a failing query is not a nonempty result" eval "! pnonempty 'syntax error('"
   # later pushes carry newer timestamps and update the series
   send $sock '{"name":"e2e_rw_total","labels":{"job":"cron"},"op":"inc","value":1}'
   waitcheck "a later push updates the counter" 15 pval 'e2e_rw_total{env="e2e",job="cron"}' 6
@@ -548,6 +553,20 @@ suite_prometheus() {
   waitcheck "final flush on SIGTERM delivers the metric" 15 pval e2e_rw_flush_total 7
   docker rm -f "$CUR-tools" >/dev/null 2>&1 || true
   CUR=$qcur
+  finish
+
+  # a series removed by the TTL clean-up gets a stale marker, so it is gone
+  # from Prometheus at once instead of after the 5m lookback
+  start prometheus-stale -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1s \
+    -metric-clean-up -metric-ttl 3s
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  send $sock '{"name":"e2e_rw_stale","op":"set","value":1}'
+  waitcheck "series arrives" 20 pval e2e_rw_stale 1
+  # the clean-up runs when an event arrives after its period: keep sending one
+  # shellcheck disable=SC2016 # expanded by eval
+  waitcheck "series is stale after the TTL clean-up" 30 \
+    eval 'send $sock "{\"name\":\"e2e_rw_tick\",\"op\":\"set\",\"value\":1}" && pempty e2e_rw_stale'
+  check "the clean-up removed it" has_log 'Deleted staled gauge metric e2e_rw_stale'
   finish
 
   # -push-format=text overrides auto: Prometheus rejects the text format, the

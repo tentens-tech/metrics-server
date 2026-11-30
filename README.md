@@ -210,8 +210,9 @@ Notes:
 - `-metric-clean-up` removes a time series that has not been updated for `-metric-ttl`.
 - `-remote` is kept for compatibility: its value is ignored and any non-empty value enables push-mode.
 - `-vmagent-url` and the `-vmagent-push-*` flags keep their names for compatibility; they apply to every push target.
-- `-push-format=auto` uses remote write when the `-vmagent-url` path ends with `/api/v1/write` (also `/api/v1/push`,
-  `/api/v1/receive` and `/api/prom/push`), and the text format otherwise. An unknown value stops the start with an error.
+- `-push-format=auto` uses the text format for Pushgateway URLs (the path contains `/metrics/job/`), remote write when
+  the `-vmagent-url` path ends with `/api/v1/write`, `/api/v1/push`, `/api/v1/receive` or `/api/prom/push`, and the
+  text format otherwise. An unknown value stops the start with an error.
 - `-shutdown-delay` makes `/health` return `503` while the process waits, so Kubernetes can stop routing before exit.
 - `-socket` is not used in push-mode: no HTTP listener is started.
 
@@ -274,7 +275,9 @@ of an unterminated JSON object. Malformed lines are logged and dropped, they do 
 
 ### Push targets
 
-`-push-format` selects the payload. With the default `auto` it follows from the path of `-vmagent-url`:
+`-push-format` selects the payload. With the default `auto` it follows from the path of `-vmagent-url`: a path with
+`/metrics/job/` is a Pushgateway grouping key and gets `text` (even when a grouping value looks like a remote write
+path, as in `/metrics/job/api/v1/push`), the remote write suffixes below get `remote-write`, anything else `text`:
 
 | Target | `-vmagent-url` | Format picked by `auto` |
 | --- | --- | --- |
@@ -283,6 +286,7 @@ of an unterminated JSON object. Malformed lines are logged and dropped, they do 
 | vmagent, VictoriaMetrics (remote write) | `http://vmagent:8429/api/v1/write` | `remote-write` |
 | Grafana Mimir, Cortex | `http://mimir:8080/api/v1/push` | `remote-write` |
 | Thanos Receive | `http://thanos-receive:19291/api/v1/receive` | `remote-write` |
+| Grafana Cloud, Cortex (legacy path) | `https://prometheus-prod.grafana.net/api/prom/push` | `remote-write` |
 | Pushgateway | `http://pushgateway:9091/metrics/job/<job>` | `text` |
 
 - `text` POSTs the Prometheus text exposition format with `Content-Type: text/plain`.
@@ -290,7 +294,15 @@ of an unterminated JSON object. Malformed lines are logged and dropped, they do 
   `WriteRequest`: snappy compressed protobuf with `Content-Encoding: snappy`, `Content-Type: application/x-protobuf` and
   `X-Prometheus-Remote-Write-Version: 0.1.0`. Counters, gauges and untyped metrics become one series each, histograms
   `_bucket` series (with `le`, including `+Inf`), `_sum` and `_count`. Every sample carries the push time, so a series
-  shows the value of the last push. The `HELP` and `TYPE` of each family are sent as metadata.
+  shows the value of the last push. The `HELP`, `TYPE` and unit of each family are sent as metadata. The
+  `User-Agent` is `metrics-server/<version>`.
+- Remote write labels follow the specification: a label with an empty value is left out (Prometheus treats it as
+  absent, so `-extra-labels=env:` adds nothing), and labels with a name outside `[a-zA-Z_][a-zA-Z0-9_]*`, a value
+  that is not valid UTF-8, or a name that is already taken (`__name__`, the `le` of a histogram bucket, the `quantile`
+  of a summary) are dropped with a warning, logged at most once a minute.
+- When a series that was pushed with remote write disappears, for example removed by `-metric-clean-up`, the next push
+  sends a [stale marker](https://prometheus.io/docs/specs/prw/remote_write_spec/#stale-markers) for it, so it ends at
+  once instead of after the query lookback (5 minutes in Prometheus).
 - Set `-push-format` explicitly when the path does not tell, for example a remote write receiver behind a proxy path.
 
 vmagent (the default):
@@ -320,8 +332,14 @@ metrics-server -remote=enabled \
 The Pushgateway keeps the last pushed values until the group is deleted, also after the job is gone.
 
 Pushed series have no scrape target, so they get no `job` and `instance` labels from the receiver (the Pushgateway adds
-the ones of the grouping key). Use `-extra-labels` to identify the source. A push answered with `4xx` or `5xx` is
-logged and counted in `metrics_server_vmagent_push_total{result}`, the next push sends the current values again.
+the ones of the grouping key). Use `-extra-labels` to identify the source.
+
+Only a `2xx` answer is a successful push. Redirects are followed only with `307` and `308`, which resend the POST; a
+`301`, `302` or `303` would turn it into a GET without body and is counted as `error_3xx`. A remote write push answered
+with `5xx` or `429`, or failing in transport, is sent again unchanged up to 3 times in total, after 0.5s and 1s, as long
+as it fits in `-vmagent-push-interval` (`-vmagent-push-timeout` for the final flush on shutdown); other `4xx` are not
+retried. Text pushes are not retried, the next push sends the current values again. Failed pushes are logged and
+counted in `metrics_server_vmagent_push_total{result}`.
 
 ## Self metrics
 
@@ -331,8 +349,9 @@ logged and counted in `metrics_server_vmagent_push_total{result}`, the next push
 | `metrics_server_deleted_metrics_total{type}` | counter | Series removed by TTL clean-up |
 | `metrics_server_staled_storage_length` | gauge | Series tracked for TTL clean-up |
 | `metrics_server_staled_clean_up_duration_seconds` | histogram | Duration of a clean-up run |
-| `metrics_server_vmagent_push_total{result}` | counter | Push attempts by outcome (push-mode) |
-| `metrics_server_vmagent_push_duration_seconds` | histogram | Duration of push HTTP calls (push-mode) |
+| `metrics_server_vmagent_push_total{result}` | counter | Pushes by final outcome: `success`, `error_3xx`, `error_4xx`, `error_5xx`, `error_transport`, `error_gather`, `error_encode` (push-mode; a retried push counts once) |
+| `metrics_server_vmagent_push_retries_total` | counter | Remote write push retries (push-mode) |
+| `metrics_server_vmagent_push_duration_seconds` | histogram | Duration of push HTTP calls, retries included (push-mode) |
 | `metrics_server_vmagent_push_bytes` | histogram | Size of push payloads (push-mode; compressed size for remote write) |
 
 ## Restrictions

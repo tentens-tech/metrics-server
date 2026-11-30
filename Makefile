@@ -1,6 +1,8 @@
 BINARY ?= metrics-server
 IMAGE  ?= ghcr.io/tentens-tech/metrics-server
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# Set with -ldflags -X; sent in the User-Agent of remote write pushes
+VERSION_VAR := github.com/tentens-tech/metrics-server/pkg/pusher.Version
 
 .DEFAULT_GOAL := help
 .PHONY: help build test lint vuln docker-build e2e clean
@@ -9,7 +11,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
 build: ## Build the binary
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY) .
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X $(VERSION_VAR)=$(VERSION)" -o $(BINARY) .
 
 test: ## Run unit tests with the race detector, writes coverage.out
 	go test -race -coverprofile=coverage.out -covermode=atomic ./...

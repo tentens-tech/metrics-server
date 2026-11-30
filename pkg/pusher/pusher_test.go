@@ -292,6 +292,8 @@ func TestPushOnce_StatusClasses(t *testing.T) {
 	}{
 		{200, false, "success"},
 		{204, false, "success"},
+		{202, false, "success"},
+		{304, true, "error_3xx"},
 		{400, true, "error_4xx"},
 		{404, true, "error_4xx"},
 		{500, true, "error_5xx"},
@@ -370,7 +372,7 @@ func TestCollectors(t *testing.T) {
 	p := NewVmagentPusher("http://x", time.Hour, time.Second, emptyGatherer{})
 	reg := prometheus.NewRegistry()
 	cs := p.Collectors()
-	if len(cs) != 3 {
+	if len(cs) != 4 {
 		t.Fatalf("collectors = %d", len(cs))
 	}
 	for _, c := range cs {

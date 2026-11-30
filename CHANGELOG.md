@@ -13,7 +13,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
   Prometheus remote write 1.0, and to the Pushgateway with the text format.
 - `-push-format` flag (`auto`, `text`, `remote-write`). The default `auto` uses remote write when the `-vmagent-url`
   path ends with `/api/v1/write` (also `/api/v1/push`, `/api/v1/receive`, `/api/prom/push`) and the text format
-  otherwise, so existing vmagent setups are unchanged. `-vmagent-url` keeps its name and default.
+  otherwise, so existing vmagent setups are unchanged. Pushgateway URLs (path with `/metrics/job/`) always get the
+  text format. `-vmagent-url` keeps its name and default.
+- Remote write pushes are retried on `5xx`, `429` and transport errors (3 attempts with exponential backoff within the
+  push interval), send stale markers for series that disappear (e.g. after `-metric-clean-up`), carry the metric
+  unit in the metadata and identify as `User-Agent: metrics-server/<version>`. Labels the remote write specification
+  does not allow are dropped with a rate-limited warning; empty label values are omitted.
+- `metrics_server_vmagent_push_retries_total` self-metric.
 - `-uds-mode` flag to set the permission bits of the socket files (default `0777`, unchanged behaviour).
 - `/health` endpoint, which returns 503 during the shutdown delay.
 - Multi-arch container image on `ghcr.io/tentens-tech/metrics-server`, signed with cosign, with SBOM and provenance.
@@ -30,6 +36,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Malformed JSON, unknown `op` values, invalid histogram buckets and negative counter increments are logged
   and dropped instead of being processed or crashing the server.
 - Payloads without a newline are capped at 64 KiB per connection.
+- Push-mode counts only `2xx` answers as success and follows only method-preserving redirects (`307`, `308`): a
+  `301`, `302` or `303`, which turned the POST into a GET and was counted as success, is now `error_3xx`.
+- The version is set at build time (`-ldflags -X github.com/tentens-tech/metrics-server/pkg/pusher.Version=...`); the
+  image, `make build` and the release binaries set it.
 
 ### Removed
 

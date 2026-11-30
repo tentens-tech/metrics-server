@@ -23,6 +23,7 @@ import (
 
 type rwSample struct {
 	value float64
+	bits  uint64
 	ts    int64
 }
 
@@ -35,6 +36,7 @@ type rwMetadata struct {
 	typ  uint64
 	name string
 	help string
+	unit string
 }
 
 type rwRequest struct {
@@ -114,6 +116,8 @@ func decodeWriteRequest(t *testing.T, b []byte) rwRequest {
 					md.name = string(v)
 				case 4:
 					md.help = string(v)
+				case 5:
+					md.unit = string(v)
 				default:
 					t.Errorf("unexpected metadata field %d", num)
 				}
@@ -150,6 +154,7 @@ func decodeSeries(t *testing.T, b []byte) rwSeries {
 				switch {
 				case num == 1 && typ == protowire.Fixed64Type:
 					smp.value = math.Float64frombits(n)
+					smp.bits = n
 				case num == 2 && typ == protowire.VarintType:
 					smp.ts = int64(n)
 				default:
@@ -211,6 +216,15 @@ func assertSeries(t *testing.T, got, want map[string]float64) {
 	if len(got) != len(want) {
 		t.Errorf("got %d series, want %d:\n%v", len(got), len(want), got)
 	}
+}
+
+// encodeRemoteWrite returns the uncompressed protobuf WriteRequest for mfs.
+func encodeRemoteWrite(mfs []*dto.MetricFamily, nowMs int64) ([]byte, error) {
+	e := newTrackingEncoder(nowMs)
+	if err := e.families(mfs); err != nil {
+		return nil, err
+	}
+	return e.buf, nil
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -309,7 +323,7 @@ func TestEncodeRemoteWrite_EdgeCases(t *testing.T) {
 	hist := dto.MetricType_HISTOGRAM
 	mfs := []*dto.MetricFamily{
 		{
-			// explicit timestamp, NaN value, empty label value
+			// explicit timestamp, NaN value, empty label value (omitted)
 			Name: str("edge_total"), Type: &counter,
 			Metric: []*dto.Metric{{
 				Label:       []*dto.LabelPair{{Name: str("empty"), Value: str("")}},
@@ -341,7 +355,7 @@ func TestEncodeRemoteWrite_EdgeCases(t *testing.T) {
 	for _, s := range req.series {
 		got[s.key()] = s.samples[0]
 	}
-	if s := got[`edge_total{empty=""}`]; !math.IsNaN(s.value) || s.ts != 42 {
+	if s := got[`edge_total`]; !math.IsNaN(s.value) || s.bits == staleNaN || s.ts != 42 {
 		t.Errorf("edge_total = %+v, want NaN at 42 (keys %v)", s, got)
 	}
 	want := map[string]float64{
@@ -428,7 +442,7 @@ func TestPushOnce_RemoteWrite(t *testing.T) {
 		"Content-Type":                      "application/x-protobuf",
 		"Content-Encoding":                  "snappy",
 		"X-Prometheus-Remote-Write-Version": "0.1.0",
-		"User-Agent":                        "metrics-server",
+		"User-Agent":                        "metrics-server/" + Version,
 	} {
 		if got := srv.header.Get(h); got != want {
 			t.Errorf("%s = %q, want %q", h, got, want)
@@ -463,8 +477,9 @@ func TestPushOnce_TextHeaders(t *testing.T) {
 	if err := p.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	// Text pushes keep Go's default User-Agent, as before remote write support.
 	if srv.header.Get("Content-Type") != "text/plain" || srv.header.Get("Content-Encoding") != "" ||
-		srv.header.Get("X-Prometheus-Remote-Write-Version") != "" || srv.header.Get("User-Agent") != "metrics-server" {
+		srv.header.Get("X-Prometheus-Remote-Write-Version") != "" || !strings.HasPrefix(srv.header.Get("User-Agent"), "Go-http-client/") {
 		t.Errorf("headers = %v", srv.header)
 	}
 	if !strings.Contains(string(srv.body), `test_events_total{kind="ok"} 3`) {
@@ -473,10 +488,11 @@ func TestPushOnce_TextHeaders(t *testing.T) {
 }
 
 func TestPushOnce_RemoteWriteStatusClasses(t *testing.T) {
-	for code, label := range map[int]string{200: "success", 204: "success", 400: "error_4xx", 500: "error_5xx"} {
+	for code, label := range map[int]string{200: "success", 204: "success", 304: "error_3xx", 400: "error_4xx", 429: "error_4xx", 500: "error_5xx"} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			srv := newRWServer(t, code)
 			p := NewVmagentPusher(srv.URL, time.Hour, time.Second, registryWithCounter(t), WithFormat(FormatRemoteWrite))
+			p.retryBackoff = time.Millisecond
 			err := p.Flush()
 			if (err != nil) != (label != "success") {
 				t.Errorf("err = %v", err)
@@ -528,6 +544,10 @@ func TestResolveFormat(t *testing.T) {
 		{FormatAuto, "http://vmagent:8429/api/v1/import/prometheus", FormatText},
 		{FormatAuto, "http://pushgateway:9091/metrics/job/cron", FormatText},
 		{FormatAuto, "http://pushgateway:9091/metrics/job/api/v1/write-ahead", FormatText},
+		{FormatAuto, "http://pushgateway:9091/metrics/job/api/v1/push", FormatText},
+		{FormatAuto, "http://pushgateway:9091/metrics/job/cron/instance/api/v1/write", FormatText},
+		{FormatAuto, "http://gw/prefix/metrics/job/x/api/prom/push/", FormatText},
+		{FormatAuto, "http://mimir:8080/metrics/jobs/api/v1/push", FormatRemoteWrite},
 		{FormatAuto, "http://host/api/v1/writer", FormatText},
 		{FormatAuto, "http://[::1", FormatText},
 		{FormatAuto, "", FormatText},

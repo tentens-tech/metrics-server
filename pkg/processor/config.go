@@ -73,7 +73,7 @@ func ParseFlags(fs *flag.FlagSet, args []string) error {
 	fs.DurationVar(&vmagentPushInterval, "vmagent-push-interval", 15*time.Second, "interval between push-mode exports to vmagent")
 	fs.DurationVar(&vmagentPushTimeout, "vmagent-push-timeout", 5*time.Second, "HTTP timeout for push-mode exports to vmagent")
 	fs.StringVar(&pushFormatFlag, "push-format", string(pusher.FormatAuto),
-		"push-mode payload format: auto (remote-write when the -vmagent-url path ends with /api/v1/write, text otherwise), text (Prometheus text format, vmagent import, Pushgateway) or remote-write (Prometheus remote write 1.0)")
+		"push-mode payload format: auto (text for Pushgateway URLs with /metrics/job/ in the path, remote-write when the -vmagent-url path ends with /api/v1/write, /api/v1/push, /api/v1/receive or /api/prom/push, text otherwise), text (Prometheus text format, vmagent import, Pushgateway) or remote-write (Prometheus remote write 1.0)")
 	fs.StringVar(&extraLabelsFlag, "extra-labels", "", "coma separated metrics extra labels (extra-labels=label1:value2,label2:value2)")
 	fs.StringVar(&labelsFilePath, "extra-labels-file-path", "", "read file with key=value labels (same as the java properties format)")
 	fs.StringVar(&pyroscopeURL, "pyroscope-url", "", "pyroscope profiler address, e.g http://localhost:4040")

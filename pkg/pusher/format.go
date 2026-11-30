@@ -24,6 +24,12 @@ const (
 // Formats lists the accepted values of ParseFormat.
 var Formats = []Format{FormatAuto, FormatText, FormatRemoteWrite}
 
+// pushgatewayPathMarker identifies Pushgateway grouping URLs such as
+// /metrics/job/<job>/<label>/<value>. Grouping values are free text, so a
+// Pushgateway URL can end with a remote write suffix, e.g.
+// /metrics/job/api/v1/push; the marker is checked first.
+const pushgatewayPathMarker = "/metrics/job/"
+
 // remoteWritePaths are URL path suffixes of well-known remote write receivers.
 var remoteWritePaths = []string{
 	"/api/v1/write",   // Prometheus --web.enable-remote-write-receiver, VictoriaMetrics, vmagent
@@ -47,9 +53,10 @@ func ParseFormat(s string) (Format, error) {
 }
 
 // ResolveFormat turns FormatAuto into a concrete format for pushURL:
+// FormatText for Pushgateway grouping URLs (the path contains /metrics/job/),
 // FormatRemoteWrite when the URL path ends with a well-known remote write
-// path such as /api/v1/write, FormatText otherwise. Other formats are
-// returned unchanged.
+// path (/api/v1/write, /api/v1/push, /api/v1/receive or /api/prom/push),
+// FormatText otherwise. Other formats are returned unchanged.
 func ResolveFormat(f Format, pushURL string) Format {
 	if f != FormatAuto {
 		return f
@@ -59,6 +66,9 @@ func ResolveFormat(f Format, pushURL string) Format {
 		return FormatText
 	}
 	p := strings.TrimRight(u.Path, "/")
+	if strings.Contains(p+"/", pushgatewayPathMarker) {
+		return FormatText
+	}
 	for _, suffix := range remoteWritePaths {
 		if strings.HasSuffix(p, suffix) {
 			return FormatRemoteWrite
