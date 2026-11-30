@@ -1,0 +1,72 @@
+# Push mode: metrics-server in a short-lived pod (CronJob).
+#
+# A job may finish before it is scraped, so metrics-server pushes its metrics
+# to the vmagent import endpoint every -vmagent-push-interval and once more on
+# shutdown. Push mode is enabled by -remote (any non-empty value, the value is
+# ignored); the endpoint comes from -vmagent-url. /metrics is not served.
+#
+# The sidecar is a native sidecar (an init container with restartPolicy:
+# Always; Kubernetes 1.29+ with the SidecarContainers gate, stable in 1.33).
+# Kubernetes stops it with SIGTERM after the job container has exited, and the
+# final flush on SIGTERM delivers the last metrics. A regular sidecar container
+# would keep the pod, and so the Job, running forever.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: report
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: metrics-server
+              image: ghcr.io/tentens-tech/metrics-server:latest # pin a release tag or digest
+              restartPolicy: Always # makes it a native sidecar
+              args:
+                - -uds=/run/metrics-server/metric-server.sock
+                - -remote=enabled
+                - -vmagent-url=http://vmagent.monitoring.svc:8429/api/v1/import/prometheus
+                - -vmagent-push-interval=15s
+                - -vmagent-push-timeout=5s
+                # Pushed series have no scrape target, so identify the job.
+                - -extra-labels=job:report,env:production
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: metrics-socket
+                  mountPath: /run/metrics-server
+          containers:
+            - name: report
+              image: registry.example.com/report:1.0.0 # your job
+              env:
+                - name: METRICS_SOCKET
+                  value: /run/metrics-server/metric-server.sock
+              volumeMounts:
+                - name: metrics-socket
+                  mountPath: /run/metrics-server
+          volumes:
+            - name: metrics-socket
+              emptyDir: {}

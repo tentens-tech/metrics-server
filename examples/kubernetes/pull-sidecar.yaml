@@ -1,0 +1,106 @@
+# Pull mode: metrics-server runs as a sidecar of a long-lived application.
+#
+# The application writes newline-delimited JSON metric events to the Unix
+# domain socket in the shared emptyDir. metrics-server accumulates them and
+# serves Prometheus metrics on :9099/metrics, which vmagent / Prometheus scrape.
+#
+# Replace the application image and pin the image of metrics-server.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  labels:
+    app: app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: app
+  template:
+    metadata:
+      labels:
+        app: app
+      annotations:
+        # Discovery by annotation-based scrape configs. With the Prometheus or
+        # VictoriaMetrics operator use a PodMonitor / VMPodScrape for the port
+        # "metrics" instead (see the bottom of this file).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9099"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.example.com/app:1.0.0 # your application
+          env:
+            # Where the application writes metric events. This is the default
+            # socket of metrics-server in the image (WORKDIR /run/metrics-server).
+            - name: METRICS_SOCKET
+              value: /run/metrics-server/metric-server.sock
+          volumeMounts:
+            - name: metrics-socket
+              mountPath: /run/metrics-server
+        - name: metrics-server
+          image: ghcr.io/tentens-tech/metrics-server:latest # pin a release tag or digest
+          args:
+            - -uds=/run/metrics-server/metric-server.sock
+            - -socket=:9099
+            # Added to every metric. Pod-specific labels are better set by the
+            # scrape config, use this for static ones.
+            - -extra-labels=app:app,env:production
+            # Optional: drop series that were not updated for -metric-ttl.
+            - -metric-clean-up
+            - -metric-ttl=24h
+            # Keep /health failing for a while on SIGTERM, so that the pod is
+            # taken out of rotation before the sidecar goes away.
+            - -shutdown-delay=5s
+          ports:
+            - name: metrics
+              containerPort: 9099
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: metrics-socket
+              mountPath: /run/metrics-server
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: metrics-socket
+          emptyDir: {}
+---
+# With the VictoriaMetrics operator (use a monitoring.coreos.com/v1 PodMonitor
+# with the same selector and port for the Prometheus operator):
+#
+# apiVersion: operator.victoriametrics.com/v1beta1
+# kind: VMPodScrape
+# metadata:
+#   name: app-metrics
+# spec:
+#   selector:
+#     matchLabels:
+#       app: app
+#   podMetricsEndpoints:
+#     - port: metrics
+#       path: /metrics

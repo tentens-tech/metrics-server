@@ -1,0 +1,38 @@
+# Local playground: metrics-server in pull mode plus a "producer" that writes
+# metric events to the shared socket.
+#
+#   docker compose -f examples/docker-compose.yaml up
+#   curl -s localhost:9099/metrics | grep example_
+#
+# The socket lives in a named volume (Unix sockets don't work in bind mounts on
+# Docker Desktop for macOS).
+services:
+  metrics-server:
+    image: ghcr.io/tentens-tech/metrics-server:latest
+    command: ["-extra-labels=env:local"]
+    ports:
+      - "9099:9099"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - socket:/run/metrics-server
+
+  producer:
+    image: alpine/socat:latest
+    depends_on: [metrics-server]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          printf '%s\n' \
+            '{"name":"example_events_total","help":"Events produced.","labels":{"source":"compose"},"op":"inc","value":1}' \
+            '{"name":"example_queue_size","labels":{"source":"compose"},"op":"set","value":'"$$(date +%S)"'}' \
+            | socat -u - UNIX-CONNECT:/run/metrics-server/metric-server.sock
+          sleep 1
+        done
+    volumes:
+      - socket:/run/metrics-server
+
+volumes:
+  socket:

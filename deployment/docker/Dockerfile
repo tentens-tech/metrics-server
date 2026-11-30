@@ -1,0 +1,52 @@
+# metrics-server image.
+#
+# The builder runs on the build host and cross-compiles for the target
+# platform, so a multi-arch build doesn't need emulation.
+#
+# Base images are pinned by digest. To update, resolve the new digests with
+#   docker buildx imagetools inspect golang:1.26-bookworm
+#   docker buildx imagetools inspect gcr.io/distroless/static-debian13:nonroot
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG GOPROXY=https://proxy.golang.org
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY main.go ./
+COPY pkg ./pkg
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/metrics-server .
+
+# Directory for the default Unix domain socket. distroless has no shell and
+# WORKDIR would create it root-owned, so it is prepared here and copied with
+# the right owner. Mount a volume on it to share the socket with the
+# application container (a named volume or emptyDir inherits this ownership).
+RUN mkdir -p /out/run/metrics-server
+
+# distroless/static: no shell, no package manager, only CA certificates, tzdata
+# and a nonroot user (65532). The binary is static (CGO_ENABLED=0), so nothing
+# else is needed at runtime.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+ARG VERSION=""
+LABEL org.opencontainers.image.title="metrics-server" \
+      org.opencontainers.image.description="Sidecar that turns newline-delimited JSON metrics from Unix domain sockets into Prometheus metrics (pull or push to vmagent)" \
+      org.opencontainers.image.source="https://github.com/tentens-tech/metrics-server" \
+      org.opencontainers.image.url="https://github.com/tentens-tech/metrics-server" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}"
+
+# The binary is root-owned and read-only. The image works with a read-only root
+# filesystem: the only writable path needed is the socket directory below.
+COPY --from=builder --chown=0:0 --chmod=0555 /out/metrics-server /usr/local/bin/metrics-server
+COPY --from=builder --chown=65532:65532 --chmod=0755 /out/run/metrics-server /run/metrics-server
+
+# The default -uds is ./metric-server.sock, i.e. /run/metrics-server/metric-server.sock.
+WORKDIR /run/metrics-server
+EXPOSE 9099
+# Numeric user so that Kubernetes runAsNonRoot can verify it.
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/metrics-server"]
