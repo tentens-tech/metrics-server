@@ -24,7 +24,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   (previously `endpoint="host"`). Check your dashboards if you relied on the old truncation.
 - Malformed JSON, unknown `op` values, invalid histogram buckets and negative counter increments are logged
   and dropped instead of being processed or crashing the server.
-- Payloads without a newline are capped at 1 MiB per connection.
+- Payloads without a newline are capped at 64 KiB per connection.
 
 ### Removed
 

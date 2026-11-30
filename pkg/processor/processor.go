@@ -26,8 +26,8 @@ const (
 	StaledMetricsBuffer  = 5000
 
 	// MaxPayloadSize bounds the amount of unterminated data buffered per
-	// connection while waiting for a complete JSON object.
-	MaxPayloadSize = 1 << 20
+	// connection while waiting for a complete JSON object. Together with // MaxConnections it caps the reassembly memory at 64 MiB.
+	MaxPayloadSize = 64 << 10
 	// MaxHistogramBuckets bounds the bucket count a client may request.
 	MaxHistogramBuckets = 1000
 	// MaxConnections bounds the number of simultaneously served UDS clients.

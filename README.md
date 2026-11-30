@@ -253,7 +253,7 @@ When several are given, the first match wins: exponential range (`bucket_min` an
 On `SIGTERM` or `SIGINT` the server marks itself not ready, waits `-shutdown-delay`, flushes (push-mode),
 removes its socket files and exits.
 
-Up to `1024` clients can be connected to the sockets at the same time, and a client may buffer up to 1 MiB
+Up to `1024` clients can be connected to the sockets at the same time, and a client may buffer up to 64 KiB
 of an unterminated JSON object. Malformed lines are logged and dropped, they do not stop the server.
 
 ## Self metrics
