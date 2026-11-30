@@ -79,14 +79,19 @@ func TestProcessMetric_ProcessedCounter(t *testing.T) {
 	for _, op := range []string{"inc", "inc", "set", "obs", "bogus", ""} {
 		app.processMetric(metric.Metric{Name: "m_" + op + "x", Operation: op, Value: 1})
 	}
-	want := map[string]float64{"inc": 2, "set": 1, "obs": 1, "unknown": 2}
+	want := map[string]float64{"inc": 2, "set": 1, "obs": 1}
 	for typ, n := range want {
 		if got := value(t, reg, "metrics_server_processed_metrics_total", map[string]string{"type": typ}); got != n {
 			t.Errorf("processed{type=%s} = %v, want %v", typ, got, n)
 		}
 	}
-	if find(t, reg, "metrics_server_processed_metrics_total", map[string]string{"type": "bogus"}) != nil {
-		t.Error("client supplied operation leaked into label values")
+	for _, typ := range []string{"bogus", "", "unknown"} {
+		if find(t, reg, "metrics_server_processed_metrics_total", map[string]string{"type": typ}) != nil {
+			t.Errorf("unknown operation %q was counted as processed", typ)
+		}
+	}
+	if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": DropUnknownOp}); got != 2 {
+		t.Errorf("dropped{reason=unknown_op} = %v, want 2", got)
 	}
 }
 

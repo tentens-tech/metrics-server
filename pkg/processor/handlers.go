@@ -58,8 +58,7 @@ func (app *App) processMetric(m metric.Metric) {
 
 	sIndex := lv.ToLI(m.Name)
 	log.Debugf("[STORAGE INDEX]: %v\n", sIndex)
-	opLabel := m.Operation
-	applied := true
+	var applied bool
 	switch m.Operation {
 	case "inc":
 		applied = app.ProcessCounter(sIndex, lv, labels, m)
@@ -68,13 +67,12 @@ func (app *App) processMetric(m metric.Metric) {
 	case "obs":
 		applied = app.ProcessHistogram(sIndex, lv, labels, m)
 	default:
-		log.Warnf("Unknown metric format")
-		// Do not let clients create unbounded label values.
-		opLabel = "unknown"
+		app.drop(DropUnknownOp, log.WarnLevel, "Unknown metric format: dropping %v with op %q", m.Name, m.Operation)
 	}
-	// Dropped events are counted in metrics_server_events_dropped_total only.
+	// Dropped events are counted in metrics_server_events_dropped_total only,
+	// so the type label only takes the three known operations.
 	if applied {
-		app.processedMetrics.WithLabelValues(opLabel).Inc()
+		app.processedMetrics.WithLabelValues(m.Operation).Inc()
 	}
 }
 

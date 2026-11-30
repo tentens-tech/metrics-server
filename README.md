@@ -378,8 +378,8 @@ counted in `metrics_server_vmagent_push_total{result}`.
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `metrics_server_processed_metrics_total{type}` | counter | Events processed by operation (`inc`, `set`, `obs`, `unknown`) |
-| `metrics_server_events_dropped_total{reason}` | counter | Events dropped: `registration_conflict`, `invalid_value`, `invalid_buckets`, `malformed`, `oversized`, `panic`, see [Restrictions](#restrictions) |
+| `metrics_server_processed_metrics_total{type}` | counter | Events applied, by operation (`inc`, `set`, `obs`) |
+| `metrics_server_events_dropped_total{reason}` | counter | Events dropped: `registration_conflict`, `invalid_value`, `invalid_buckets`, `malformed`, `oversized`, `unknown_op`, `panic`, see [Restrictions](#restrictions) |
 | `metrics_server_deleted_metrics_total{type}` | counter | Series removed by TTL clean-up |
 | `metrics_server_staled_storage_length` | gauge | Series tracked for TTL clean-up |
 | `metrics_server_staled_clean_up_duration_seconds` | histogram | Duration of a clean-up run |

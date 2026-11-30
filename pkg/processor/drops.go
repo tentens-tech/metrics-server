@@ -23,12 +23,14 @@ const (
 	DropMalformed = "malformed"
 	// DropOversized: data larger than MaxPayloadSize.
 	DropOversized = "oversized"
+	// DropUnknownOp: an op other than inc, set or obs.
+	DropUnknownOp = "unknown_op"
 	// DropPanic: the event caused a panic while it was applied.
 	DropPanic = "panic"
 )
 
 var dropReasons = []string{
-	DropRegistrationConflict, DropInvalidValue, DropInvalidBuckets, DropMalformed, DropOversized, DropPanic,
+	DropRegistrationConflict, DropInvalidValue, DropInvalidBuckets, DropMalformed, DropOversized, DropUnknownOp, DropPanic,
 }
 
 // dropLogInterval rate-limits the log of dropped events, per reason.
