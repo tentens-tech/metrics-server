@@ -21,7 +21,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   does not allow are dropped with a rate-limited warning; empty label values are omitted.
 - `metrics_server_vmagent_push_retries_total` self-metric.
 - `-uds-mode` flag to set the permission bits of the socket files (default `0777`, unchanged behaviour).
-- `/health` endpoint, which returns 503 during the shutdown delay.
+- `/health` endpoint, which returns 503 during the shutdown delay, and its alias `/readyz`.
+- `/livez` liveness endpoint, which stays 200 during the shutdown delay; the Kubernetes example uses it for the
+  liveness probe instead of `/health`.
+- `metrics_server_events_dropped_total{reason}` self-metric counting dropped events (`registration_conflict`,
+  `invalid_value`, `invalid_buckets`, `malformed`, `oversized`, `panic`).
 - Multi-arch container image on `ghcr.io/tentens-tech/metrics-server`, signed with cosign, with SBOM and provenance.
 - Unit tests, Docker-based end-to-end tests, CI and security scanning.
 
@@ -34,7 +38,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Inline `-extra-labels` values may contain colons: `endpoint:host:8429` now gives `endpoint="host:8429"`
   (previously `endpoint="host"`). Check your dashboards if you relied on the old truncation.
 - Malformed JSON, unknown `op` values, invalid histogram buckets and negative counter increments are logged
-  and dropped instead of being processed or crashing the server.
+  and dropped instead of being processed or crashing the server. The log of dropped events is rate-limited to one
+  message per reason and minute.
+- Shutdown drains before the final push: the sockets are closed, connected clients get up to 1s to finish, every
+  received event is processed, then push-mode flushes once more (drain bounded to 5s).
+- A socket that cannot be created (missing directory, no permission, a file that is not a socket) stops the start
+  with exit status 1 and an error naming the socket; previously the server logged it and reported ready.
+  Empty and duplicate `-uds-pool` entries are ignored.
 - Payloads without a newline are capped at 64 KiB per connection.
 - Push-mode counts only `2xx` answers as success and follows only method-preserving redirects (`307`, `308`): a
   `301`, `302` or `303`, which turned the POST into a GET and was counted as success, is now `error_3xx`.
@@ -52,3 +62,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Startup hang on a missing `-extra-labels-file-path` file and a panic on a malformed `-extra-labels` entry.
 - Panics on `"labels": null` and invalid histogram bucket configurations.
 - Shutdown no longer removes a non-socket file at a configured socket path.
+- Events with a metric name that is already registered with other label keys (or type, or help) were dropped only the
+  first time; later ones updated a collector that was never exported. Every such event is now dropped, counted and
+  logged.
+- Events written right before `SIGTERM` could be lost in push-mode, because the final push ran before the queued
+  events were processed.
+- `-metric-clean-up` removed expired series only when a new event arrived; it now runs on its own timer.

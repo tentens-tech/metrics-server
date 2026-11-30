@@ -37,6 +37,8 @@ func TestPullModeEndToEnd(t *testing.T) {
 	app.MetricRegistry.Counter = make(map[string]*prometheus.CounterVec)
 	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec)
 	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec)
+	reg := prometheus.NewRegistry()
+	app.SetRegistry(reg)
 	app.InitMetrics()
 	t.Cleanup(app.Close)
 

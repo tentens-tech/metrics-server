@@ -153,6 +153,14 @@ suite_image() {
     "[ \"\$(docker run --rm -v $CUR-vol:/v:ro --entrypoint stat $TIMG -c %u /v)\" = 65532 ]"
   check "container is running" running
   finish
+
+  # a socket that cannot be created stops the start with a clear error
+  check "a -uds in a missing directory stops the start with a clear error" eval \
+    "{ docker run --rm $IMG -uds /nonexistent/m.sock 2>&1 || true; } | grep -F 'cannot create unix socket /nonexistent/m.sock'"
+  check "a -uds in a missing directory exits non-zero" eval "! docker run --rm $IMG -uds /nonexistent/m.sock >/dev/null 2>&1"
+  check "a bad -uds-pool entry exits non-zero" eval "! docker run --rm $IMG -uds-pool /nonexistent/p.sock >/dev/null 2>&1"
+  check "a regular file at the socket path stops the start" eval \
+    "{ docker run --rm $IMG -uds /etc/passwd 2>&1 || true; } | grep -F '/etc/passwd exists and is not a socket'"
 }
 
 suite_pull() {
@@ -160,6 +168,8 @@ suite_pull() {
   local sock=/run/metrics-server/metric-server.sock
   waitcheck "/metrics is served" 15 metrics
   check "/health is 200" code 200 localhost:9099/health
+  check "/readyz is 200" code 200 localhost:9099/readyz
+  check "/livez is 200" code 200 localhost:9099/livez
 
   # counters
   send $sock '{"name":"e2e_requests_total","help":"Requests.","labels":{"method":"GET"},"op":"inc","value":1}'
@@ -352,6 +362,18 @@ suite_malformed() {
   send $sock '{"name":"e2e_after_bad_total","op":"inc","value":1}'
   waitcheck "valid event after malformed input is processed" 10 has '^e2e_after_bad_total 1$'
   check "unknown op is not exported" lacks '^e2e_unknown_op'
+  check "malformed events are counted" has '^metrics_server_events_dropped_total\{reason="malformed"\} [1-9][0-9]*$'
+  check "oversized data is counted" has '^metrics_server_events_dropped_total\{reason="oversized"\} [1-9][0-9]*$'
+
+  # a name that is registered with other label keys: every such event is dropped and counted
+  send $sock '{"name":"e2e_conflict_total","labels":{"a":"1"},"op":"inc","value":1}'
+  waitcheck "first label set is registered" 10 has '^e2e_conflict_total\{a="1"\} 1$'
+  send $sock '{"name":"e2e_conflict_total","labels":{"b":"1"},"op":"inc","value":1}'
+  send $sock '{"name":"e2e_conflict_total","labels":{"b":"1"},"op":"inc","value":1}'
+  waitcheck "every conflicting event is counted" 10 \
+    has '^metrics_server_events_dropped_total\{reason="registration_conflict"\} 2$'
+  check "conflicting label set is not exported" lacks '^e2e_conflict_total\{b='
+  check "the conflict is logged" has_log 'cannot register it'
   finish
 }
 
@@ -368,6 +390,8 @@ suite_shutdown() {
   sleep 1
   check "still running during -shutdown-delay" running
   check "/health is 503 during -shutdown-delay" code 503 localhost:9099/health
+  check "/readyz is 503 during -shutdown-delay" code 503 localhost:9099/readyz
+  check "/livez stays 200 during -shutdown-delay" code 200 localhost:9099/livez
   waitcheck "exits after the delay" 15 stopped
   local took=$((SECONDS - t0))
   check "exit took at least the -shutdown-delay (${took}s)" eval "[ $took -ge 3 ]"
@@ -473,6 +497,17 @@ suite_push() {
   check "final flush on SIGTERM delivers the metric" fhas '^e2e_flush_total\{job="cron"\} 7$'
   finish
 
+  # events written right before SIGTERM are processed before the final flush
+  "${fcurl[@]}" -X POST localhost:8429/reset
+  start push-drain -- -remote=enabled -vmagent-url "$url" -vmagent-push-interval 1h
+  waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
+  tools sh -c "i=0; while [ \$i -lt 200 ]; do echo '{\"name\":\"e2e_drain_total\",\"op\":\"inc\",\"value\":1}'; i=\$((i+1)); done | socat -u - UNIX-CONNECT:$sock"
+  docker kill -s TERM "$CUR" >/dev/null
+  waitcheck "exits" 15 stopped
+  check "exit code 0" exit_code 0
+  check "events sent right before SIGTERM are all in the final flush" fhas '^e2e_drain_total 200$'
+  finish
+
   # a vmagent that rejects pushes must not break the server
   "${fcurl[@]}" -X POST localhost:8429/reset
   docker rm -f "$fake" >/dev/null
@@ -562,10 +597,8 @@ suite_prometheus() {
   waitcheck "socket exists" 15 eval 'volume_files | grep -x metric-server.sock'
   send $sock '{"name":"e2e_rw_stale","op":"set","value":1}'
   waitcheck "series arrives" 20 pval e2e_rw_stale 1
-  # the clean-up runs when an event arrives after its period: keep sending one
-  # shellcheck disable=SC2016 # expanded by eval
-  waitcheck "series is stale after the TTL clean-up" 30 \
-    eval 'send $sock "{\"name\":\"e2e_rw_tick\",\"op\":\"set\",\"value\":1}" && pempty e2e_rw_stale'
+  # no further events: the clean-up runs on its own timer
+  waitcheck "series is stale after the TTL clean-up" 30 pempty e2e_rw_stale
   check "the clean-up removed it" has_log 'Deleted staled gauge metric e2e_rw_stale'
   finish
 

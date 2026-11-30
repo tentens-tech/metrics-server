@@ -30,12 +30,21 @@ var exitFunc = os.Exit
 func (app *App) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(app.registerer(), promhttp.HandlerFor(app.gatherer(), promhttp.HandlerOpts{})))
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+	// Readiness: 503 from SIGTERM on, so the pod is taken out of rotation
+	// during -shutdown-delay. /readyz is an alias of /health.
+	readiness := func(w http.ResponseWriter, _ *http.Request) {
 		if ready.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
+	}
+	mux.HandleFunc("/health", readiness)
+	mux.HandleFunc("/readyz", readiness)
+	// Liveness: 200 as long as the process serves HTTP, also while it shuts
+	// down, so that a liveness probe does not kill it during -shutdown-delay.
+	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
 	})
 	return http.AllowQuerySemicolons(mux)
 }
@@ -52,7 +61,7 @@ func (app *App) newHTTPServer(addr string) *http.Server {
 	}
 }
 
-// serveHTTP serves /metrics and /health on addr until Close. It returns nil
+// serveHTTP serves /metrics, /health, /readyz and /livez on addr until Close. It returns nil
 // after a clean shutdown.
 func (app *App) serveHTTP(addr string) error {
 	server := app.newHTTPServer(addr)
@@ -91,23 +100,26 @@ func handleSignals(signals <-chan os.Signal) {
 	GracefulShutdown(shutdownDelay)
 }
 
-// GracefulShutdown marks the app not ready, waits shutdownDelay, flushes the
-// pusher, removes the socket files and exits the process.
+// GracefulShutdown marks the app not ready, waits shutdownDelay, stops
+// ingestion and processes every event received so far (bounded by
+// shutdownDrainTimeout, see Drain), then flushes the pusher, stops the app
+// and exits the process. Closing the listeners removes exactly the socket
+// files this process created.
 func GracefulShutdown(shutdownDelay time.Duration) {
 	ready.Store(false)
 	log.Printf("Shutting down")
 	time.Sleep(shutdownDelay)
 
-	if app := runningApp.Load(); app != nil && app.pusher != nil {
-		app.pusher.Stop()
-		if err := app.pusher.Flush(); err != nil {
-			log.Warnf("final flush to vmagent failed: %v; metrics for this run may be lost", err)
-		}
-	}
-
-	// Closing our own listeners unlinks exactly the socket files this process
-	// created; paths that were never ours are left untouched.
 	if app := runningApp.Load(); app != nil {
+		if !app.Drain(shutdownDrainTimeout) {
+			log.Warnf("Shutdown: drain did not complete within %s; events still in flight are lost", shutdownDrainTimeout)
+		}
+		if app.pusher != nil {
+			app.pusher.Stop()
+			if err := app.pusher.Flush(); err != nil {
+				log.Warnf("final flush to vmagent failed: %v; metrics for this run may be lost", err)
+			}
+		}
 		app.Close()
 	}
 	exitFunc(0)

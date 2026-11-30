@@ -13,15 +13,27 @@ import (
 	"github.com/tentens-tech/metrics-server/pkg/metric"
 )
 
+// LocalMetricProcessor applies metric events to the registry until Close, or
+// until LocalMetric is closed by the shutdown drain. It is the only goroutine
+// that touches MetricRegistry, so the TTL clean-up runs here as well, on its
+// own ticker, also when no events arrive.
 func (app *App) LocalMetricProcessor() {
+	var cleanUp <-chan time.Time
+	if metricCleanUp && app.MetricRegistry.CleanUpPeriod != nil {
+		cleanUp = app.MetricRegistry.CleanUpPeriod.C
+	}
 	for {
-		var m metric.Metric
 		select {
 		case <-app.stop:
 			return
-		case m = <-app.LocalMetric:
+		case m, ok := <-app.LocalMetric:
+			if !ok {
+				return
+			}
+			app.processMetric(m)
+		case <-cleanUp:
+			app.CleanUpStaledMetrics()
 		}
-		app.processMetric(m)
 	}
 }
 
@@ -30,7 +42,7 @@ func (app *App) LocalMetricProcessor() {
 func (app *App) processMetric(m metric.Metric) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Errorf("Dropping metric %v: %v", m.Name, r)
+			app.drop(DropPanic, log.ErrorLevel, "Dropping metric %v: %v", m.Name, r)
 		}
 	}()
 
@@ -60,7 +72,6 @@ func (app *App) processMetric(m metric.Metric) {
 		opLabel = "unknown"
 	}
 	app.processedMetrics.WithLabelValues(opLabel).Inc()
-	app.CleanUpStaledMetrics()
 }
 
 func (app *App) addDeadline(typ, name string, lv LabelKV) {
@@ -72,23 +83,45 @@ func (app *App) addDeadline(typ, name string, lv LabelKV) {
 	})
 }
 
+// registerVec registers a new metric vector and returns the collector to use:
+// vec itself, or an identical collector that is already registered (same
+// name, help, label keys) when it has the type of vec. On any other error,
+// e.g. the name is taken with other label keys, the event is dropped and
+// counted, and nothing is stored, so the next event tries again.
+func registerVec[V prometheus.Collector](app *App, kind string, vec V, m metric.Metric, labels []string) (V, bool) {
+	err := app.registerer().Register(vec)
+	if err == nil {
+		return vec, true
+	}
+	var are prometheus.AlreadyRegisteredError
+	if errors.As(err, &are) {
+		if existing, ok := are.ExistingCollector.(V); ok {
+			return existing, true
+		}
+	}
+	app.drop(DropRegistrationConflict, log.ErrorLevel,
+		"Dropping %s metric %v with label keys %v: cannot register it: %v", kind, m.Name, labels, err)
+	var zero V
+	return zero, false
+}
+
 func (app *App) ProcessCounter(sIndex string, lv LabelKV, labels []string, m metric.Metric) {
 	if m.Value < 0 || math.IsNaN(m.Value) {
-		log.Warnf("Counter metric %v %v ignored: value %v is not a valid increment", m.Name, m.Labels, m.Value)
+		app.drop(DropInvalidValue, log.WarnLevel, "Counter metric %v %v ignored: value %v is not a valid increment", m.Name, m.Labels, m.Value)
 		return
 	}
 	vec := app.MetricRegistry.Counter[sIndex]
 	if vec == nil {
 		log.Printf("Init new counter metric %v %v", m.Name, labels)
-		vec = prometheus.NewCounterVec(prometheus.CounterOpts{
+		var ok bool
+		vec, ok = registerVec(app, "counter", prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: m.Name,
 			Help: m.Help,
-		}, labels)
-		app.MetricRegistry.Counter[sIndex] = vec
-		if err := app.registerer().Register(vec); err != nil {
-			log.Errorf("Counter metric %v %v is already registered, %v", m.Name, m.Labels, err)
+		}, labels), m, labels)
+		if !ok {
 			return
 		}
+		app.MetricRegistry.Counter[sIndex] = vec
 	} else {
 		log.Debugf("Increment existing counter metric %v %v", m.Name, labels)
 	}
@@ -100,15 +133,15 @@ func (app *App) ProcessGauge(sIndex string, lv LabelKV, labels []string, m metri
 	vec := app.MetricRegistry.Gauge[sIndex]
 	if vec == nil {
 		log.Printf("Init new gauge metric %v %v", m.Name, labels)
-		vec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		var ok bool
+		vec, ok = registerVec(app, "gauge", prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: m.Name,
 			Help: m.Help,
-		}, labels)
-		app.MetricRegistry.Gauge[sIndex] = vec
-		if err := app.registerer().Register(vec); err != nil {
-			log.Errorf("Gauge metric %v %v is already registered, %v", m.Name, m.Labels, err)
+		}, labels), m, labels)
+		if !ok {
 			return
 		}
+		app.MetricRegistry.Gauge[sIndex] = vec
 	} else {
 		log.Debugf("Set existing gauge metric %v %v", m.Name, labels)
 	}
@@ -185,19 +218,19 @@ func (app *App) ProcessHistogram(sIndex string, lv LabelKV, labels []string, m m
 		log.Printf("Init new histogram metric %v %v", m.Name, labels)
 		buckets, err := buildBuckets(m)
 		if err != nil {
-			log.Errorf("Histogram metric %v %v dropped: %v", m.Name, m.Labels, err)
+			app.drop(DropInvalidBuckets, log.ErrorLevel, "Histogram metric %v %v dropped: %v", m.Name, m.Labels, err)
 			return
 		}
-		vec = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		var ok bool
+		vec, ok = registerVec(app, "histogram", prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    m.Name,
 			Help:    m.Help,
 			Buckets: buckets,
-		}, labels)
-		app.MetricRegistry.Histogram[sIndex] = vec
-		if err = app.registerer().Register(vec); err != nil {
-			log.Errorf("Histogram metric %v %v is already registered, %v", m.Name, m.Labels, err)
+		}, labels), m, labels)
+		if !ok {
 			return
 		}
+		app.MetricRegistry.Histogram[sIndex] = vec
 	} else {
 		log.Debugf("Observe existing metric %v %v", m.Name, labels)
 	}

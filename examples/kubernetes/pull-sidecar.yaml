@@ -60,6 +60,9 @@ spec:
           ports:
             - name: metrics
               containerPort: 9099
+          # /health turns 503 on SIGTERM (readiness); /livez stays 200 while
+          # the process runs, so the liveness probe does not kill the sidecar
+          # during -shutdown-delay.
           readinessProbe:
             httpGet:
               path: /health
@@ -67,7 +70,7 @@ spec:
             periodSeconds: 5
           livenessProbe:
             httpGet:
-              path: /health
+              path: /livez
               port: metrics
             initialDelaySeconds: 5
             periodSeconds: 10

@@ -3,6 +3,7 @@ package processor
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,7 +99,7 @@ func TestProcessMetric_UnknownOperationWarns(t *testing.T) {
 	}
 }
 
-func TestProcessMetric_LabelSetMismatchAlreadyRegistered(t *testing.T) {
+func TestProcessMetric_LabelSetMismatchIsDroppedAndCounted(t *testing.T) {
 	tests := []struct {
 		name string
 		op   string
@@ -112,20 +113,124 @@ func TestProcessMetric_LabelSetMismatchAlreadyRegistered(t *testing.T) {
 			app, reg := newTestApp(t)
 			hook := captureLogs(t)
 			name := "mismatch_" + tc.name
-			app.processMetric(metric.Metric{Name: name, Labels: map[string]string{"a": "1"}, Operation: tc.op, Value: 1})
-			app.processMetric(metric.Metric{Name: name, Labels: map[string]string{"b": "1"}, Operation: tc.op, Value: 1})
+			first := map[string]string{"a": "1"}
+			app.processMetric(metric.Metric{Name: name, Labels: first, Operation: tc.op, Value: 1})
+			// every event with the conflicting label keys is dropped, not
+			// only the first one
+			for i := 0; i < 3; i++ {
+				app.processMetric(metric.Metric{Name: name, Labels: map[string]string{"b": "1"}, Operation: tc.op, Value: 1})
+			}
 
-			if !hasLog(hook, log.ErrorLevel, "is already registered") {
-				t.Error("expected 'already registered' error log")
+			if !hasLog(hook, log.ErrorLevel, "cannot register it") {
+				t.Error("expected a registration error log")
+			}
+			if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": DropRegistrationConflict}); got != 3 {
+				t.Errorf("dropped{registration_conflict} = %v, want 3", got)
 			}
 			mf := family(t, reg, name)
 			if mf == nil || len(mf.GetMetric()) != 1 {
 				t.Fatalf("expected exactly the first series to be exported, got %v", mf)
 			}
-			if got := labelsOf(mf.GetMetric()[0]); !reflect.DeepEqual(got, map[string]string{"a": "1"}) {
+			if got := labelsOf(mf.GetMetric()[0]); !reflect.DeepEqual(got, first) {
 				t.Errorf("exported labels = %v", got)
 			}
+			// the rejected vector must not be stored: nothing may update a
+			// collector that is never exposed
+			idx := LabelKV{"b", "1"}
+			sIndex := idx.ToLI(name)
+			if app.MetricRegistry.Counter[sIndex] != nil || app.MetricRegistry.Gauge[sIndex] != nil || app.MetricRegistry.Histogram[sIndex] != nil {
+				t.Error("unregistered vector was stored in the registry")
+			}
 		})
+	}
+}
+
+func TestProcessMetric_InvalidNameIsDroppedAndCountedEveryTime(t *testing.T) {
+	app, reg := newTestApp(t)
+	for i := 0; i < 2; i++ {
+		app.processMetric(metric.Metric{Name: "bad name", Labels: map[string]string{"__bad": "x"}, Operation: "set", Value: 1})
+	}
+	if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": DropRegistrationConflict}); got != 2 {
+		t.Errorf("dropped{registration_conflict} = %v, want 2", got)
+	}
+	if len(app.MetricRegistry.Gauge) != 0 {
+		t.Error("invalid vector was stored in the registry")
+	}
+}
+
+func TestProcessMetric_ReusesIdenticalRegisteredCollector(t *testing.T) {
+	app, reg := newTestApp(t)
+	existing := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "shared_total"}, []string{"a"})
+	reg.MustRegister(existing)
+	existing.WithLabelValues("1").Add(2)
+
+	app.processMetric(metric.Metric{Name: "shared_total", Labels: map[string]string{"a": "1"}, Operation: "inc", Value: 3})
+	if got := value(t, reg, "shared_total", map[string]string{"a": "1"}); got != 5 {
+		t.Errorf("shared_total = %v, want 5 (the registered collector is reused)", got)
+	}
+	if app.MetricRegistry.Counter[(&LabelKV{"a", "1"}).ToLI("shared_total")] != existing {
+		t.Error("the already registered collector should be stored")
+	}
+}
+
+func TestProcessMetric_AlreadyRegisteredWithOtherTypeIsDropped(t *testing.T) {
+	app, reg := newTestApp(t)
+	// same descriptor (name, help, label keys), but a gauge
+	reg.MustRegister(prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "typed"}, []string{"a"}))
+	app.processMetric(metric.Metric{Name: "typed", Labels: map[string]string{"a": "1"}, Operation: "inc", Value: 1})
+	if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": DropRegistrationConflict}); got != 1 {
+		t.Errorf("dropped{registration_conflict} = %v, want 1", got)
+	}
+	if len(app.MetricRegistry.Counter) != 0 {
+		t.Error("counter stored although the name is a gauge")
+	}
+}
+
+func TestDroppedEvents_AllReasonsAreExported(t *testing.T) {
+	_, reg := newTestApp(t)
+	for _, r := range dropReasons {
+		if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": r}); got != 0 {
+			t.Errorf("dropped{%s} = %v, want 0", r, got)
+		}
+	}
+}
+
+func TestDropLogger_RateLimitsPerReason(t *testing.T) {
+	now := time.Unix(0, 0)
+	d := &dropLogger{interval: time.Minute, now: func() time.Time { return now }}
+	if ok, n := d.allow("a"); !ok || n != 0 {
+		t.Fatalf("first message: %v %d", ok, n)
+	}
+	if ok, _ := d.allow("a"); ok {
+		t.Error("second message within the interval must be suppressed")
+	}
+	if ok, _ := d.allow("b"); !ok {
+		t.Error("other reasons are limited separately")
+	}
+	_, _ = d.allow("a")
+	now = now.Add(time.Minute)
+	if ok, n := d.allow("a"); !ok || n != 2 {
+		t.Errorf("after the interval: %v, suppressed %d, want true, 2", ok, n)
+	}
+}
+
+func TestDrop_LogsRateLimitedAndCountsAll(t *testing.T) {
+	app, reg := newTestApp(t)
+	hook := captureLogs(t)
+	for i := 0; i < 5; i++ {
+		app.processMetric(metric.Metric{Name: "neg_total", Operation: "inc", Value: -1})
+	}
+	if got := value(t, reg, "metrics_server_events_dropped_total", map[string]string{"reason": DropInvalidValue}); got != 5 {
+		t.Errorf("dropped{invalid_value} = %v, want 5", got)
+	}
+	n := 0
+	for _, e := range hook.AllEntries() {
+		if strings.Contains(e.Message, "not a valid increment") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("logged %d times, want 1 (rate-limited)", n)
 	}
 }
 
@@ -293,8 +398,6 @@ func TestTTLCleanUp_DeletesStaleSeries(t *testing.T) {
 	app, reg := newTestApp(t)
 	metricCleanUp = true
 	metricTTL = -time.Second // every deadline is already in the past
-	tick := make(chan time.Time, 1)
-	app.MetricRegistry.CleanUpPeriod = &time.Ticker{C: tick}
 	app.MetricRegistry.Deadline = map[string]*MetricTTL{}
 
 	lbl := map[string]string{"a": "1"}
@@ -310,8 +413,8 @@ func TestTTLCleanUp_DeletesStaleSeries(t *testing.T) {
 		}
 	}
 
-	tick <- time.Now()
-	app.processMetric(metric.Metric{Name: "other", Operation: "set", Value: 1}) // triggers clean up
+	app.processMetric(metric.Metric{Name: "other", Operation: "set", Value: 1})
+	app.CleanUpStaledMetrics()
 
 	for _, n := range []string{"ttl_c", "ttl_g", "ttl_h"} {
 		if find(t, reg, n, lbl) != nil {
@@ -335,17 +438,15 @@ func TestTTLCleanUp_DeletesStaleSeries(t *testing.T) {
 	}
 }
 
-func TestTTLCleanUp_KeepsFreshSeriesAndNoTickNoop(t *testing.T) {
+func TestTTLCleanUp_KeepsFreshSeries(t *testing.T) {
 	app, reg := newTestApp(t)
 	metricCleanUp = true
 	metricTTL = time.Hour
-	tick := make(chan time.Time, 1)
-	app.MetricRegistry.CleanUpPeriod = &time.Ticker{C: tick}
 
 	lbl := map[string]string{"a": "1"}
 	app.processMetric(metric.Metric{Name: "fresh_c", Labels: lbl, Operation: "inc", Value: 1})
-	app.processMetric(metric.Metric{Name: "fresh_c", Labels: lbl, Operation: "inc", Value: 1}) // no tick: nothing happens
-	tick <- time.Now()
+	app.processMetric(metric.Metric{Name: "fresh_c", Labels: lbl, Operation: "inc", Value: 1})
+	app.CleanUpStaledMetrics()
 	app.processMetric(metric.Metric{Name: "fresh_c", Labels: lbl, Operation: "inc", Value: 1})
 
 	if got := value(t, reg, "fresh_c", lbl); got != 3 {
@@ -356,18 +457,59 @@ func TestTTLCleanUp_KeepsFreshSeriesAndNoTickNoop(t *testing.T) {
 	}
 }
 
+func TestProcessMetric_DoesNotCleanUp(t *testing.T) {
+	// The clean-up runs on its ticker in LocalMetricProcessor, not per event.
+	app, reg := newTestApp(t)
+	metricCleanUp = true
+	metricTTL = -time.Second
+	app.processMetric(metric.Metric{Name: "kept_g", Operation: "set", Value: 1})
+	app.processMetric(metric.Metric{Name: "kept_g", Operation: "set", Value: 2})
+	if got := value(t, reg, "kept_g", map[string]string{}); got != 2 {
+		t.Errorf("kept_g = %v, want 2", got)
+	}
+}
+
+func TestLocalMetricProcessor_CleansUpWithoutEvents(t *testing.T) {
+	app, reg := newTestApp(t)
+	metricCleanUp = true
+	metricTTL = -time.Second // expired as soon as it is set
+	tick := make(chan time.Time)
+	app.MetricRegistry.CleanUpPeriod = &time.Ticker{C: tick}
+	app.MetricRegistry.Deadline = map[string]*MetricTTL{}
+	app.spawn(app.LocalMetricProcessor)
+
+	app.LocalMetric <- metric.Metric{Name: "idle_g", Labels: map[string]string{"a": "1"}, Operation: "set", Value: 1}
+	waitFor(t, "series", func() bool { return find(t, reg, "idle_g", map[string]string{"a": "1"}) != nil })
+	// no further events: the tick alone removes the series
+	tick <- time.Now()
+	waitFor(t, "clean up", func() bool { return find(t, reg, "idle_g", map[string]string{"a": "1"}) == nil })
+	waitFor(t, "deleted counter", func() bool {
+		m := find(t, reg, "metrics_server_deleted_metrics_total", map[string]string{"type": "set"})
+		return m != nil && m.GetCounter().GetValue() == 1
+	})
+}
+
+func TestLocalMetricProcessor_ReturnsWhenInputIsClosed(t *testing.T) {
+	app, _ := newTestApp(t)
+	done := make(chan struct{})
+	go func() { app.LocalMetricProcessor(); close(done) }()
+	close(app.LocalMetric)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("LocalMetricProcessor did not return")
+	}
+}
+
 func TestTTLCleanUp_UnknownTypeAndMissingVec(t *testing.T) {
 	app, reg := newTestApp(t)
 	metricCleanUp = true
-	tick := make(chan time.Time, 1)
-	app.MetricRegistry.CleanUpPeriod = &time.Ticker{C: tick}
 	past := time.Now().Add(-time.Minute)
 	lv := LabelKV{"a", "1"}
 	app.MetricRegistry.Deadline = map[string]*MetricTTL{
 		lv.ToLVI("weird"):  {Name: "weird", Type: "zzz", LabelKV: lv, Time: past},
 		lv.ToLVI("absent"): {Name: "absent", Type: "inc", LabelKV: lv, Time: past},
 	}
-	tick <- time.Now()
 	app.CleanUpStaledMetrics()
 	if n := len(app.MetricRegistry.Deadline); n != 0 {
 		t.Errorf("deadlines left = %d, want 0", n)
@@ -378,8 +520,11 @@ func TestTTLCleanUp_UnknownTypeAndMissingVec(t *testing.T) {
 }
 
 func TestCleanUp_DisabledOrWithoutTicker(t *testing.T) {
-	app, _ := newTestApp(t)
+	app, reg := newTestApp(t)
 	app.CleanUpStaledMetrics() // disabled
+	if find(t, reg, "metrics_server_staled_clean_up_duration_seconds", map[string]string{}) != nil {
+		t.Error("disabled clean up must not run")
+	}
 	metricCleanUp = true
 	app.CleanUpStaledMetrics() // enabled but no ticker: must not panic
 	app.MetricRegistry.AddDeadline(&MetricTTL{Name: "n", LabelKV: LabelKV{"a", "b"}})

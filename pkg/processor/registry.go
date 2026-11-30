@@ -69,55 +69,52 @@ func (r *MetricRegistry) AddDeadline(mTTL *MetricTTL) {
 	r.Deadline[mTTL.LabelKV.ToLVI(mTTL.Name)] = mTTL
 }
 
+// CleanUpStaledMetrics removes every series whose deadline has passed. It
+// must run in the goroutine that owns MetricRegistry: LocalMetricProcessor
+// calls it on every tick of CleanUpPeriod, whether or not events arrive.
 func (app *App) CleanUpStaledMetrics() {
-	if !metricCleanUp || app.MetricRegistry.CleanUpPeriod == nil {
+	if !metricCleanUp {
 		return
 	}
-	select {
-	case <-app.MetricRegistry.CleanUpPeriod.C:
-		t := time.Now()
-		log.Printf("Start metric clean up, mem: %v", memAlloc())
-		for key, mTTL := range app.MetricRegistry.Deadline {
-			log.Debugf("Process %+v", mTTL)
-			if !time.Now().After(mTTL.Time) {
-				continue
-			}
-			index := mTTL.LabelKV.ToLI(mTTL.Name)
-			switch mTTL.Type {
-			case "inc":
-				if vec := app.MetricRegistry.Counter[index]; vec != nil {
-					vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
-				}
-				log.Warnf("Deleted staled counter metric %v, with labels %v", mTTL.Name, key)
-			case "set":
-				if vec := app.MetricRegistry.Gauge[index]; vec != nil {
-					vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
-				}
-				log.Warnf("Deleted staled gauge metric %v, with labels %v", mTTL.Name, key)
-			case "obs":
-				if vec := app.MetricRegistry.Histogram[index]; vec != nil {
-					vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
-				}
-				log.Warnf("Deleted staled histogram metric %v, with labels %v", mTTL.Name, key)
-			default:
-				log.Warnf("Staled unknown type of metric %v %+v", index, mTTL)
-			}
-			delete(app.MetricRegistry.Deadline, key)
-			app.deletedMetrics.WithLabelValues(mTTL.Type).Inc()
+	t := time.Now()
+	log.Printf("Start metric clean up, mem: %v", memAlloc())
+	for key, mTTL := range app.MetricRegistry.Deadline {
+		log.Debugf("Process %+v", mTTL)
+		if !t.After(mTTL.Time) {
+			continue
 		}
-		runtime.GC()
-		eTime := time.Since(t)
-
-		staledStorageLen := len(app.MetricRegistry.Deadline)
-		log.Printf("Clean up exec time: %v, storage: %v, cregistry: %v, gregistry: %v, hregistry: %v, mem: %v",
-			eTime.Seconds(), staledStorageLen, len(app.MetricRegistry.Counter),
-			len(app.MetricRegistry.Gauge), len(app.MetricRegistry.Histogram), memAlloc())
-		app.staledDuration.WithLabelValues().Observe(eTime.Seconds())
-		app.staledStorage.WithLabelValues().Set(float64(staledStorageLen))
-
-	default:
-		return
+		index := mTTL.LabelKV.ToLI(mTTL.Name)
+		switch mTTL.Type {
+		case "inc":
+			if vec := app.MetricRegistry.Counter[index]; vec != nil {
+				vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
+			}
+			log.Warnf("Deleted staled counter metric %v, with labels %v", mTTL.Name, key)
+		case "set":
+			if vec := app.MetricRegistry.Gauge[index]; vec != nil {
+				vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
+			}
+			log.Warnf("Deleted staled gauge metric %v, with labels %v", mTTL.Name, key)
+		case "obs":
+			if vec := app.MetricRegistry.Histogram[index]; vec != nil {
+				vec.DeletePartialMatch(mTTL.LabelKV.ToMap())
+			}
+			log.Warnf("Deleted staled histogram metric %v, with labels %v", mTTL.Name, key)
+		default:
+			log.Warnf("Staled unknown type of metric %v %+v", index, mTTL)
+		}
+		delete(app.MetricRegistry.Deadline, key)
+		app.deletedMetrics.WithLabelValues(mTTL.Type).Inc()
 	}
+	runtime.GC()
+	eTime := time.Since(t)
+
+	staledStorageLen := len(app.MetricRegistry.Deadline)
+	log.Printf("Clean up exec time: %v, storage: %v, cregistry: %v, gregistry: %v, hregistry: %v, mem: %v",
+		eTime.Seconds(), staledStorageLen, len(app.MetricRegistry.Counter),
+		len(app.MetricRegistry.Gauge), len(app.MetricRegistry.Histogram), memAlloc())
+	app.staledDuration.WithLabelValues().Observe(eTime.Seconds())
+	app.staledStorage.WithLabelValues().Set(float64(staledStorageLen))
 }
 
 func memAlloc() string {

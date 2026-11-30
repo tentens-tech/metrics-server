@@ -73,7 +73,61 @@ func effectiveUDSMode() os.FileMode {
 	return udsMode
 }
 
-// CollectorUDSServer serves the primary -uds socket until Close.
+// udsPaths returns the socket paths of -uds and -uds-pool, without empty
+// entries and duplicates (listening twice on one path would replace the first
+// socket).
+func udsPaths() []string {
+	seen := make(map[string]bool)
+	var paths []string
+	for _, p := range append([]string{uds}, strings.Split(udsPool, ",")...) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+// listenUDS creates the unix socket at path, replacing a stale socket left
+// by a previous run, and sets its permission bits.
+func listenUDS(path string) (net.Listener, error) {
+	if err := removeStaleSocket(path); err != nil {
+		return nil, fmt.Errorf("cannot create unix socket %s: %w", path, err)
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot create unix socket %s: %w", path, err)
+	}
+	if err = os.Chmod(path, effectiveUDSMode()); err != nil { // #nosec G302 -- mode is operator configurable, default keeps clients of any uid working
+		_ = l.Close()
+		return nil, fmt.Errorf("cannot set the mode of unix socket %s: %w", path, err)
+	}
+	log.Printf("Listen uds %v for metric collection", path)
+	return l, nil
+}
+
+// listenUDSAll creates every socket of paths. On an error the sockets
+// created so far are closed and removed.
+func listenUDSAll(paths []string) ([]net.Listener, error) {
+	listeners := make([]net.Listener, 0, len(paths))
+	for _, p := range paths {
+		l, err := listenUDS(p)
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return nil, err
+		}
+		listeners = append(listeners, l)
+	}
+	return listeners, nil
+}
+
+// CollectorUDSServer serves the primary -uds socket until Close. Start
+// creates the sockets itself and fails when one cannot be created; this
+// function only logs the error.
 func (app *App) CollectorUDSServer() {
 	app.serveUDS(uds)
 }
@@ -92,26 +146,34 @@ func (app *App) CollectorUDSServerPool() {
 
 // serveUDS listens on path and serves clients until the listener is closed.
 func (app *App) serveUDS(path string) {
-	if err := removeStaleSocket(path); err != nil {
-		log.Printf("Listen uds error. %v", err)
-		return
-	}
-	log.Printf("Listen uds %v for metric collection", path)
-	l, err := net.Listen("unix", path)
+	l, err := listenUDS(path)
 	if err != nil {
-		log.Printf("Listen uds error. %v", err)
+		log.Errorf("Listen uds error. %v", err)
 		return
 	}
-	if err = os.Chmod(path, effectiveUDSMode()); err != nil { // #nosec G302 -- mode is operator configurable, default keeps clients of any uid working
-		log.Errorf("Set uds file attributes error. %v", err)
-		_ = l.Close()
+	if !app.trackListener(l, func() { _ = l.Close() }) {
 		return
 	}
-	if !app.trackCloser(l, func() { _ = l.Close() }) {
-		return
-	}
-	defer app.untrackCloser(l)
+	defer app.untrackListener(l)
+	app.acceptLoop(l, path)
+}
 
+// serveListener tracks l, so that Drain and Close close it, and serves its
+// clients in a new goroutine. Tracking happens before it returns, so a Drain
+// right after it cannot miss the listener.
+func (app *App) serveListener(l net.Listener, path string) {
+	if !app.trackListener(l, func() { _ = l.Close() }) {
+		return
+	}
+	app.spawn(func() {
+		defer app.untrackListener(l)
+		app.acceptLoop(l, path)
+	})
+}
+
+// acceptLoop serves the clients of l until l is closed by Drain or Close.
+// The listener must be tracked, see serveListener.
+func (app *App) acceptLoop(l net.Listener, path string) {
 	sem := make(chan struct{}, MaxConnections)
 	for {
 		fd, err := l.Accept()
@@ -133,7 +195,7 @@ func (app *App) serveUDS(path string) {
 			_ = fd.Close()
 			return
 		}
-		app.spawn(func() {
+		app.spawnIngest(func() {
 			defer func() { <-sem }()
 			app.MetricCollector(fd, path)
 		})
@@ -154,10 +216,10 @@ func (app *App) sendRaw(msg RawDataMessage) bool {
 // to the RawDataParser. It always closes c.
 func (app *App) MetricCollector(c net.Conn, source string) {
 	key := &c
-	if !app.trackCloser(key, func() { _ = c.Close() }) {
+	if !app.trackConn(key, func() { _ = c.Close() }) {
 		return
 	}
-	defer app.untrackCloser(key)
+	defer app.untrackConn(key)
 	defer func() { _ = c.Close() }()
 
 	remote := fmt.Sprintf("%s#%d", source, app.connSeq.Add(1))
@@ -195,7 +257,8 @@ func capTrailer(s string) (kept string, skip bool) {
 
 // RawDataParser reassembles the byte stream of every connection into complete
 // JSON objects. Frames larger than MaxPayloadSize are dropped together with
-// the remainder of their line.
+// the remainder of their line. When RawData is closed it closes MetricBuffer
+// and returns.
 func (app *App) RawDataParser() {
 	trailers := make(map[string]string)
 	skipping := make(map[string]bool)
@@ -205,7 +268,12 @@ func (app *App) RawDataParser() {
 		select {
 		case <-app.stop:
 			return
-		case dataMessage = <-app.RawData:
+		case msg, ok := <-app.RawData:
+			if !ok {
+				close(app.MetricBuffer)
+				return
+			}
+			dataMessage = msg
 		}
 		remote := dataMessage.Remote
 		if dataMessage.Closed {
@@ -234,7 +302,7 @@ func (app *App) RawDataParser() {
 		if len(positions) == 0 {
 			kept, skip := capTrailer(data)
 			if kept != data {
-				log.Warnf("Dropping oversized data without a complete JSON object from %v", remote)
+				app.drop(DropOversized, log.WarnLevel, "Dropping oversized data without a complete JSON object from %v", remote)
 			}
 			trailers[remote] = kept
 			if skip {
@@ -247,7 +315,7 @@ func (app *App) RawDataParser() {
 		for i, pos := range positions {
 			start, end := pos[0], pos[1]
 			if end-start > MaxPayloadSize {
-				log.Warnf("Dropping oversized JSON object (%d bytes) from %v", end-start, remote)
+				app.drop(DropOversized, log.WarnLevel, "Dropping oversized JSON object (%d bytes) from %v", end-start, remote)
 			} else {
 				select {
 				case app.MetricBuffer <- MetricBufferMessage{Data: data[start:end], Remote: remote}:
@@ -259,7 +327,7 @@ func (app *App) RawDataParser() {
 			if i == len(positions)-1 && end < len(data) && data[end:] != "\n" {
 				kept, skip := capTrailer(data[end:])
 				if kept != data[end:] {
-					log.Warnf("Dropping oversized trailing data from %v", remote)
+					app.drop(DropOversized, log.WarnLevel, "Dropping oversized trailing data from %v", remote)
 				}
 				trailers[remote] = kept
 				if skip {
@@ -293,19 +361,25 @@ func truncate(s string, n int) string {
 }
 
 // MetricParser decodes JSON objects into metrics. Malformed objects are
-// logged and dropped.
+// logged and dropped. When MetricBuffer is closed it closes LocalMetric and
+// returns.
 func (app *App) MetricParser() {
 	for {
 		var dataMessage MetricBufferMessage
 		select {
 		case <-app.stop:
 			return
-		case dataMessage = <-app.MetricBuffer:
+		case msg, ok := <-app.MetricBuffer:
+			if !ok {
+				close(app.LocalMetric)
+				return
+			}
+			dataMessage = msg
 		}
 		log.Debugf("[RAW PARSED METRIC]: %v\n", dataMessage.Data)
 		m, err := parseMetric(dataMessage.Data)
 		if err != nil {
-			log.Warnf("Metric %v unmarshal error, %v", truncate(dataMessage.Data, 256), err)
+			app.drop(DropMalformed, log.WarnLevel, "Metric %v unmarshal error, %v", truncate(dataMessage.Data, 256), err)
 			continue
 		}
 		log.Debugf("[RECEIVED]: %+v\n", m)

@@ -32,6 +32,7 @@ Two roles:
 - [Flags](#flags)
 - [Wire format](#wire-format)
 - [Modes](#modes)
+  - [Health endpoints](#health-endpoints)
   - [Push targets](#push-targets)
 - [Self metrics](#self-metrics)
 - [Restrictions](#restrictions)
@@ -99,6 +100,10 @@ spec:
       readinessProbe:
         httpGet:
           path: /health
+          port: metrics
+      livenessProbe:
+        httpGet:
+          path: /livez
           port: metrics
       securityContext:
         runAsNonRoot: true
@@ -207,13 +212,16 @@ go install github.com/tentens-tech/metrics-server@latest
 Notes:
 
 - `-extra-labels` and `-extra-labels-file-path` labels are added to every metric. In the file, one `key=value` per line.
-- `-metric-clean-up` removes a time series that has not been updated for `-metric-ttl`.
+- `-metric-clean-up` removes a time series that has not been updated for `-metric-ttl`. The clean-up runs every
+  `-metric-ttl` (plus 1%) on its own, also when no new events arrive, so a series is gone at most about two TTLs after
+  its last update.
 - `-remote` is kept for compatibility: its value is ignored and any non-empty value enables push-mode.
 - `-vmagent-url` and the `-vmagent-push-*` flags keep their names for compatibility; they apply to every push target.
 - `-push-format=auto` uses the text format for Pushgateway URLs (the path contains `/metrics/job/`), remote write when
   the `-vmagent-url` path ends with `/api/v1/write`, `/api/v1/push`, `/api/v1/receive` or `/api/prom/push`, and the
   text format otherwise. An unknown value stops the start with an error.
-- `-shutdown-delay` makes `/health` return `503` while the process waits, so Kubernetes can stop routing before exit.
+- `-shutdown-delay` makes `/health` (and `/readyz`) return `503` while the process waits, so Kubernetes can stop routing
+  before exit. `/livez` stays `200`, see [Health endpoints](#health-endpoints).
 - `-socket` is not used in push-mode: no HTTP listener is started.
 
 ## Wire format
@@ -263,12 +271,37 @@ When several are given, the first match wins: exponential range (`bucket_min` an
 | | Pull-mode | Push-mode |
 | --- | --- | --- |
 | Enabled by | default | `-remote=<any non-empty value>` |
-| Output | HTTP `GET :9099/metrics`, `GET /health` | HTTP POST to `-vmagent-url` every `-vmagent-push-interval`, text format or remote write |
+| Output | HTTP `GET :9099/metrics`, `/health`, `/readyz`, `/livez` | HTTP POST to `-vmagent-url` every `-vmagent-push-interval`, text format or remote write |
 | Best for | long-lived pods | cron jobs and short-lived pods |
 | On shutdown | stops after `-shutdown-delay` | stops the pusher and flushes the final batch |
 
-On `SIGTERM` or `SIGINT` the server marks itself not ready, waits `-shutdown-delay`, flushes (push-mode),
-removes its socket files and exits.
+On `SIGTERM` or `SIGINT` the server:
+
+1. marks itself not ready (`/health` and `/readyz` return `503`) and waits `-shutdown-delay`;
+2. closes its sockets, so no new clients connect, and removes the socket files;
+3. lets connected clients finish for up to 1 second, then closes their connections;
+4. processes every event received so far;
+5. pushes once more (push-mode), so events written right before the signal are delivered;
+6. exits with status 0.
+
+Steps 2 to 4 take at most 5 seconds; events still in flight after that are lost and a warning is logged. The final push
+is bounded by `-vmagent-push-timeout`. Keep `terminationGracePeriodSeconds` above `-shutdown-delay` plus these bounds.
+
+The server creates all its sockets before it reports ready. When a socket cannot be created (missing directory, no
+permission, a file that is not a socket at the path), it exits with status 1 and an error that names the socket.
+
+### Health endpoints
+
+In pull-mode the HTTP listener serves, besides `/metrics`:
+
+| Path | Status | Use as |
+| --- | --- | --- |
+| `/health` | `200` when ready, `503` from `SIGTERM` on | readiness probe |
+| `/readyz` | same as `/health` | readiness probe |
+| `/livez` | `200` as long as the process serves HTTP, also during shutdown | liveness probe |
+
+Do not use `/health` as a liveness probe together with `-shutdown-delay`: it fails on purpose during the delay, and the
+kubelet could kill the container before the shutdown is complete.
 
 Up to `1024` clients can be connected to the sockets at the same time, and a client may buffer up to 64 KiB
 of an unterminated JSON object. Malformed lines are logged and dropped, they do not stop the server.
@@ -346,6 +379,7 @@ counted in `metrics_server_vmagent_push_total{result}`.
 | Metric | Type | Description |
 | --- | --- | --- |
 | `metrics_server_processed_metrics_total{type}` | counter | Events processed by operation (`inc`, `set`, `obs`, `unknown`) |
+| `metrics_server_events_dropped_total{reason}` | counter | Events dropped: `registration_conflict`, `invalid_value`, `invalid_buckets`, `malformed`, `oversized`, `panic`, see [Restrictions](#restrictions) |
 | `metrics_server_deleted_metrics_total{type}` | counter | Series removed by TTL clean-up |
 | `metrics_server_staled_storage_length` | gauge | Series tracked for TTL clean-up |
 | `metrics_server_staled_clean_up_duration_seconds` | histogram | Duration of a clean-up run |
@@ -356,15 +390,21 @@ counted in `metrics_server_vmagent_push_total{result}`.
 
 ## Restrictions
 
-A given metric name may only be registered with one label set. Sending two payloads with the same name but different
-label keys logs an "already registered" error and drops the second.
+A given metric name may only be registered with one set of label keys, one type and one help text. Once a name is
+registered, every event that uses it with other label keys, another type or another help text is dropped, as are events
+with a name or label name that Prometheus does not accept. Each of them is counted in
+`metrics_server_events_dropped_total{reason="registration_conflict"}` and logged as an error.
+
+Invalid events (malformed JSON, negative counter increments, invalid bucket configurations, oversized payloads) are
+dropped as well and counted with their own `reason`. The log of dropped events is rate-limited to one message per reason
+and minute; the counter counts every event.
 
 ## Security
 
 - The collector sockets are created with mode `0777` by default so that clients running under any uid can write to them.
   Restrict it with `-uds-mode` (for example `-uds-mode=0660`) and share the socket directory only with the
   application container.
-- The `/metrics` and `/health` endpoints have no authentication. Do not expose the port outside the pod network.
+- The `/metrics`, `/health`, `/readyz` and `/livez` endpoints have no authentication. Do not expose the port outside the pod network.
 - Release images and binaries are signed and attested, see [SECURITY.md](SECURITY.md) for how to verify them
   and how to report a vulnerability privately.
 

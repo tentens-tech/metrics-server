@@ -44,13 +44,15 @@ func TestPushModeEndToEnd(t *testing.T) {
 	app.MetricRegistry.Counter = make(map[string]*prometheus.CounterVec)
 	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec)
 	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec)
+	reg := prometheus.NewRegistry()
+	app.SetRegistry(reg)
 	app.InitMetrics()
 	t.Cleanup(app.Close)
 
 	uds = udsPath
 	udsPool = ""
 
-	app.pusher = pusher.NewVmagentPusher(srv.URL, 50*time.Millisecond, 1*time.Second, prometheus.DefaultGatherer)
+	app.pusher = pusher.NewVmagentPusher(srv.URL, 50*time.Millisecond, 1*time.Second, reg)
 	go app.pusher.Run()
 
 	app.spawn(app.RawDataParser)

@@ -32,6 +32,10 @@ func TestHTTPHandler_HealthAndMetrics(t *testing.T) {
 	}{
 		{"health ready", true, "/health", 200, ""},
 		{"health not ready", false, "/health", 503, ""},
+		{"readyz ready", true, "/readyz", 200, ""},
+		{"readyz not ready", false, "/readyz", 503, ""},
+		{"livez ready", true, "/livez", 200, ""},
+		{"livez stays 200 while shutting down", false, "/livez", 200, ""},
 		{"metrics", true, "/metrics", 200, "served_total 4"},
 		{"metrics with semicolon query", true, "/metrics?a=1;b=2", 200, "served_total 4"},
 		{"unknown path", true, "/nope", 404, ""},

@@ -398,7 +398,7 @@ func TestCollectorUDSServer_RefusesToRemoveRegularFile(t *testing.T) {
 	if err != nil || string(b) != "keep me" {
 		t.Errorf("regular file was clobbered: %q %v", b, err)
 	}
-	if !hasLog(hook, log.InfoLevel, "Listen uds error") {
+	if !hasLog(hook, log.ErrorLevel, "Listen uds error") {
 		t.Error("expected listen error log")
 	}
 }

@@ -10,12 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/tentens-tech/metrics-server/pkg/pusher"
 )
 
 func startArgs(t *testing.T, args ...string) (*App, error) {
 	t.Helper()
 	resetGlobals(t)
+	startRegistry = prometheus.NewRegistry()
+	t.Cleanup(func() { startRegistry = nil })
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	app, err := Start(fs, args)
