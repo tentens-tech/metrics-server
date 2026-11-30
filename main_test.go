@@ -1,11 +1,14 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"metrics-server/pkg/metric"
 	"metrics-server/pkg/processor"
+	"net"
+	"os"
 	"reflect"
 	"sort"
 	"testing"
@@ -102,9 +105,7 @@ func TestMetricParser(t *testing.T) {
 			metric.Metric{
 				Name: "metric",
 				Labels: map[string]string{
-					"label1":      "labelvalue1",
-					"source_app":  "",
-					"data_source": "",
+					"label1": "labelvalue1",
 				},
 				Operation: "inc",
 				Value:     1.0,
@@ -211,6 +212,39 @@ func TestLocalMetricProcessor(t *testing.T) {
 	}
 }
 
+func TestStartApp_PushMode_NoHTTPServer(t *testing.T) {
+	// reset flag.CommandLine so we can parse a custom args vector
+	oldArgs := os.Args
+	oldCmd := flag.CommandLine
+	defer func() {
+		os.Args = oldArgs
+		flag.CommandLine = oldCmd
+	}()
+
+	flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
+	os.Args = []string{
+		"metrics-server",
+		"-remote=ignored",
+		"-vmagent-url=http://127.0.0.1:0/",
+		"-uds=./test-push-mode.sock",
+		"-socket=:19099",
+	}
+
+	// Run StartApp in a goroutine; it blocks.
+	go processor.StartApp()
+	// Allow goroutines to register.
+	time.Sleep(200 * time.Millisecond)
+
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:19099", 100*time.Millisecond)
+	if err == nil {
+		conn.Close()
+		t.Fatalf("port 19099 is accepting connections; expected push-mode to skip HTTP server")
+	}
+
+	// cleanup
+	_ = os.Remove("./test-push-mode.sock")
+}
+
 func BenchmarkMetricTTL(b *testing.B) {
 	metricTTL := time.Second * 1
 	app := processor.App{}
@@ -219,7 +253,6 @@ func BenchmarkMetricTTL(b *testing.B) {
 	app.RawData = make(chan processor.RawDataMessage, 512)
 	app.MetricBuffer = make(chan processor.MetricBufferMessage, 1)
 	app.LocalMetric = make(chan metric.Metric, 0)
-	app.RemoteMetric = make(chan metric.Metric, 0)
 	app.MetricRegistry.Counter = make(map[string]*prometheus.CounterVec, 100)
 	app.MetricRegistry.Gauge = make(map[string]*prometheus.GaugeVec, 100)
 	app.MetricRegistry.Histogram = make(map[string]*prometheus.HistogramVec, 100)
