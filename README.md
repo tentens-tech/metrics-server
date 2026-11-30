@@ -1,28 +1,186 @@
 # metrics-server
 
-Sidecar that bridges PHP applications to vmagent. Accepts newline-delimited JSON metric payloads over a Unix domain socket, accumulates Prometheus counters/gauges/histograms in memory, and either exposes them via HTTP for vmagent to scrape (pull-mode) or pushes them to vmagent over HTTP on a fixed interval (push-mode).
+[![CI](https://github.com/tentens-tech/metrics-server/actions/workflows/ci.yml/badge.svg)](https://github.com/tentens-tech/metrics-server/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/tentens-tech/metrics-server/actions/workflows/codeql.yml/badge.svg)](https://github.com/tentens-tech/metrics-server/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/tentens-tech/metrics-server/badge)](https://scorecard.dev/viewer/?uri=github.com/tentens-tech/metrics-server)
+[![codecov](https://codecov.io/gh/tentens-tech/metrics-server/branch/main/graph/badge.svg)](https://codecov.io/gh/tentens-tech/metrics-server)
+[![Go Report Card](https://goreportcard.com/badge/github.com/tentens-tech/metrics-server)](https://goreportcard.com/report/github.com/tentens-tech/metrics-server)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/tentens-tech/metrics-server)](https://github.com/tentens-tech/metrics-server/releases)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/tentens-tech/metrics-server)](https://go.dev/)
 
-Two production roles:
+Sidecar that bridges short-lived and non-Go applications (PHP, cron jobs, scripts) to Prometheus-compatible
+monitoring. It accepts newline-delimited JSON metric payloads over a Unix domain socket, accumulates Prometheus
+counters, gauges and histograms in memory, and either exposes them over HTTP for Prometheus or vmagent to scrape
+(pull-mode) or pushes them to vmagent over HTTP on a fixed interval (push-mode).
 
-- **Pull-mode** — sidecar in long-lived PHP app pods. UDS in, `:9099/metrics` out, scraped by vmagent.
-- **Push-mode** — sidecar in cron pods. UDS in, periodic HTTP POST to vmagent's `/api/v1/import/prometheus` endpoint. Push-mode is enabled when `-remote` is set to any non-empty value (the value itself is ignored — the URL is read from `-vmagent-url`).
+Two roles:
 
-## Run
+- **Pull-mode** - sidecar in long-lived pods. Unix socket in, `:9099/metrics` out, scraped by Prometheus or vmagent.
+- **Push-mode** - sidecar in cron or batch pods that live too short to be scraped. Unix socket in, periodic HTTP POST
+  to vmagent's `/api/v1/import/prometheus` endpoint, and a final flush on shutdown.
+  Push-mode is enabled when `-remote` is set to any non-empty value (the value itself is ignored,
+  the URL is read from `-vmagent-url`).
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Installation](#installation)
+- [Flags](#flags)
+- [Wire format](#wire-format)
+- [Modes](#modes)
+- [Self metrics](#self-metrics)
+- [Restrictions](#restrictions)
+- [Security](#security)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Quick start
+
+### Docker
+
+Pull-mode with a socket in a named volume that the application container shares:
 
 ```sh
-go run main.go [flags]
+docker volume create metrics-socket
+docker run -d --name metrics-server \
+  -v metrics-socket:/run/metrics-server \
+  -p 9099:9099 \
+  ghcr.io/tentens-tech/metrics-server:latest
+
+# Send a metric through the socket (from any container that mounts the volume)
+docker run --rm -i -v metrics-socket:/run/metrics-server alpine/socat \
+  - UNIX-CONNECT:/run/metrics-server/metric-server.sock \
+  <<< '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}'
+
+curl -s localhost:9099/metrics | grep smoke
+```
+
+The image is based on distroless, runs as the unprivileged user `65532` and works with a read-only root filesystem.
+The default socket is `/run/metrics-server/metric-server.sock`.
+
+### Kubernetes sidecar
+
+The application container and the sidecar share the socket directory through an `emptyDir`.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9099"
+spec:
+  volumes:
+    - name: metrics-socket
+      emptyDir: {}
+  containers:
+    - name: app
+      image: example/app:latest
+      volumeMounts:
+        - name: metrics-socket
+          mountPath: /run/metrics-server
+    - name: metrics-server
+      image: ghcr.io/tentens-tech/metrics-server:latest
+      args:
+        - -uds=/run/metrics-server/metric-server.sock
+        - -socket=:9099
+        - -extra-labels=app:my-app
+        - -shutdown-delay=5s
+      ports:
+        - name: metrics
+          containerPort: 9099
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: metrics
+      securityContext:
+        runAsNonRoot: true
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: metrics-socket
+          mountPath: /run/metrics-server
+```
+
+For a cron pod, use push-mode instead:
+
+```yaml
+args:
+  - -uds=/run/metrics-server/metric-server.sock
+  - -remote=enabled
+  - -vmagent-url=http://vmagent.monitoring.svc.cluster.local:8429/api/v1/import/prometheus
+  - -vmagent-push-interval=15s
+```
+
+### From source
+
+```sh
+go run main.go -uds ./metric-server.sock -socket :9099
+# in another shell:
+echo '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}' | nc -U ./metric-server.sock -w 1
+curl -s localhost:9099/metrics | grep smoke
+```
+
+Push-mode:
+
+```sh
+go run main.go -uds ./metric-server.sock -remote=enabled \
+  -vmagent-url=http://localhost:8429/api/v1/import/prometheus \
+  -vmagent-push-interval=2s
+echo '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}' | nc -U ./metric-server.sock -w 1
+# observe POSTs at the vmagent endpoint
+```
+
+Sample payloads are in [client/metrics.json](client/metrics.json). Reference clients are
+[client/main.go](client/main.go) (Go) and [client/client.php](client/client.php) (PHP).
+
+## Installation
+
+### Docker image
+
+Multi-arch images (linux/amd64, linux/arm64) are published to the GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/tentens-tech/metrics-server:latest   # latest release
+docker pull ghcr.io/tentens-tech/metrics-server:v1.0.0   # a specific release
+```
+
+Images are signed with cosign and carry an SBOM and a provenance attestation,
+see [Verifying releases](SECURITY.md#verifying-releases).
+
+### Binary
+
+Binaries for linux/amd64 and linux/arm64 and their `checksums.txt` are attached to every
+[GitHub release](https://github.com/tentens-tech/metrics-server/releases):
+
+```sh
+VERSION=v1.0.0
+curl -fsSLO "https://github.com/tentens-tech/metrics-server/releases/download/${VERSION}/metrics-server_${VERSION}_linux_amd64.tar.gz"
+tar xzf "metrics-server_${VERSION}_linux_amd64.tar.gz" metrics-server
+```
+
+### Go
+
+```sh
+go install github.com/tentens-tech/metrics-server@latest
 ```
 
 ## Flags
 
-```
+```text
 -debug                          enable debug log level
 -socket <addr>                  HTTP /metrics listen addr (pull-mode only, default :9099)
 -uds <path>                     primary UDS listen path (default ./metric-server.sock)
 -uds-pool <p1,p2,...>           additional UDS listen paths
+-uds-mode <octal>               permission bits of the socket files (default 0777)
 -extra-labels <k:v,k:v>         inline labels added to every metric
 -extra-labels-file-path <path>  Java-properties-style file with extra labels
--shutdown-delay <duration>      delay before os.Exit(0) on SIGTERM (default 0s)
+-shutdown-delay <duration>      delay before exit on SIGTERM (default 0s)
 -metric-clean-up                enable TTL cleanup
 -metric-ttl <duration>          TTL for cleanup (default 24h)
 -pyroscope-url <url>            Pyroscope endpoint (optional)
@@ -33,15 +191,25 @@ go run main.go [flags]
 -vmagent-push-timeout <dur>     HTTP timeout per push (default 5s)
 ```
 
+Notes:
+
+- `-extra-labels` and `-extra-labels-file-path` labels are added to every metric. In the file, one `key=value` per line.
+- `-metric-clean-up` removes a time series that has not been updated for `-metric-ttl`.
+- `-remote` is kept for compatibility: its value is ignored and any non-empty value enables push-mode.
+- `-shutdown-delay` makes `/health` return `503` while the process waits, so Kubernetes can stop routing before exit.
+- `-socket` is not used in push-mode: no HTTP listener is started.
+
 ## Wire format
 
-Newline-delimited JSON over UDS. One object per metric event:
+Newline-delimited JSON over a Unix domain socket. One object per metric event:
 
 | `op`  | Semantics                       |
 | ----- | ------------------------------- |
 | `inc` | Counter accumulation (delta)    |
 | `set` | Gauge overwrite                 |
 | `obs` | Histogram observation           |
+
+Counter increments must be non-negative numbers, other values are dropped with a warning.
 
 ### Counter
 
@@ -63,35 +231,74 @@ Newline-delimited JSON over UDS. One object per metric event:
 
 Optional bucket configuration fields on the first observation:
 
-- `buckets` (int) — number of buckets (default 20)
-- `bucket_width` (float) — linear bucket width (default 10)
-- `bucket_min`, `bucket_max` — exponential range
-- `bucket_factor` — exponential factor
-- `bucket_custom` ([float]) — explicit bucket boundaries
+- `buckets` (int) - number of buckets (default 20, at most 1000)
+- `bucket_width` (float) - linear bucket width (default 10)
+- `bucket_start` (float) - first linear bucket boundary (default 0)
+- `bucket_min`, `bucket_max` - exponential range
+- `bucket_factor` - exponential factor
+- `bucket_custom` ([float]) - explicit bucket boundaries
 
-## Local smoke test
+When several are given, the first match wins: exponential range (`bucket_min` and `bucket_max`), then
+`bucket_factor`, then `bucket_custom`, then linear buckets. Boundaries must be strictly increasing.
 
-Pull-mode:
+## Modes
 
-```sh
-go run main.go -uds ./metric-server.sock -socket :9099
-# in another shell:
-echo '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}' | nc -U ./metric-server.sock -w 1
-curl -s localhost:9099/metrics | grep smoke
-```
+| | Pull-mode | Push-mode |
+| --- | --- | --- |
+| Enabled by | default | `-remote=<any non-empty value>` |
+| Output | HTTP `GET :9099/metrics`, `GET /health` | HTTP POST to `-vmagent-url` every `-vmagent-push-interval` |
+| Best for | long-lived pods | cron jobs and short-lived pods |
+| On shutdown | stops after `-shutdown-delay` | stops the pusher and flushes the final batch |
 
-Push-mode:
+On `SIGTERM` or `SIGINT` the server marks itself not ready, waits `-shutdown-delay`, flushes (push-mode),
+removes its socket files and exits.
 
-```sh
-go run main.go -uds ./metric-server.sock -remote=enabled \
-  -vmagent-url=http://localhost:8429/api/v1/import/prometheus \
-  -vmagent-push-interval=2s
-echo '{"name":"smoke","labels":{"a":"1"},"op":"inc","value":1}' | nc -U ./metric-server.sock -w 1
-# observe POSTs at the vmagent endpoint
-```
+Up to `1024` clients can be connected to the sockets at the same time, and a client may buffer up to 1 MiB
+of an unterminated JSON object. Malformed lines are logged and dropped, they do not stop the server.
 
-Sample payloads are in `client/metrics.json`. Reference clients in `client/main.go` (Go) and `client/client.php` (PHP).
+## Self metrics
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `metrics_server_processed_metrics_total{type}` | counter | Events processed by operation (`inc`, `set`, `obs`, `unknown`) |
+| `metrics_server_deleted_metrics_total{type}` | counter | Series removed by TTL clean-up |
+| `metrics_server_staled_storage_length` | gauge | Series tracked for TTL clean-up |
+| `metrics_server_staled_clean_up_duration_seconds` | histogram | Duration of a clean-up run |
+| `metrics_server_vmagent_push_total{result}` | counter | Push attempts by outcome (push-mode) |
+| `metrics_server_vmagent_push_duration_seconds` | histogram | Duration of push HTTP calls (push-mode) |
+| `metrics_server_vmagent_push_bytes` | histogram | Size of push payloads (push-mode) |
 
 ## Restrictions
 
-A given metric name may only be registered with one label set. Sending two payloads with the same name but different label keys logs an "already registered" error and drops the second.
+A given metric name may only be registered with one label set. Sending two payloads with the same name but different
+label keys logs an "already registered" error and drops the second.
+
+## Security
+
+- The collector sockets are created with mode `0777` by default so that clients running under any uid can write to them.
+  Restrict it with `-uds-mode` (for example `-uds-mode=0660`) and share the socket directory only with the
+  application container.
+- The `/metrics` and `/health` endpoints have no authentication. Do not expose the port outside the pod network.
+- Release images and binaries are signed and attested, see [SECURITY.md](SECURITY.md) for how to verify them
+  and how to report a vulnerability privately.
+
+## Development
+
+```sh
+make test        # unit tests with the race detector
+make lint        # golangci-lint
+make vuln        # govulncheck
+make e2e         # end-to-end tests in Docker (needs Docker)
+make docker-build
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md)
+first. Report security issues privately, see [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

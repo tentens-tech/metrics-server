@@ -1,0 +1,12 @@
+# Badges and pages of workflows that only exist after they are merged to main
+https://github.com/tentens-tech/metrics-server/actions/workflows/.*
+# Pages that need a signed-in user
+https://github.com/tentens-tech/metrics-server/security/advisories/new
+# Badge images and report cards: external services that sometimes time out
+https://img.shields.io/.*
+https://goreportcard.com/.*
+https://codecov.io/.*
+https://api.securityscorecards.dev/.*
+https://scorecard.dev/.*
+# Registry pages need a registry client
+https://ghcr.io/.*
