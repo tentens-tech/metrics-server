@@ -162,6 +162,13 @@ jobs:
       - name: Run tests with JUnit output
         run: gotestsum --junitfile junit.xml --format testdox -- -race -coverprofile=coverage.out -covermode=atomic ./...
 
+      - name: Fuzz
+        run: |
+          go test -run '^$' -fuzz '^FuzzJsonExtractor$' -fuzztime 30s ./pkg/processor
+          go test -run '^$' -fuzz '^FuzzProcessEvent$' -fuzztime 30s ./pkg/processor
+          go test -run '^$' -fuzz '^FuzzParseExtraLabels$' -fuzztime 30s ./pkg/processor
+          go test -run '^$' -fuzz '^FuzzEncodeRemoteWrite$' -fuzztime 30s ./pkg/pusher
+
       - name: Generate test summary
         if: always()
         run: |

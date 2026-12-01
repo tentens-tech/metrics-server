@@ -6,6 +6,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Fuzz tests for the socket stream, JSON events, `-extra-labels` and the remote write encoder, run in CI and with
+  `make fuzz`.
+
 ## [1.4.0] - 2026-12-01
 
 First release on GitHub.
