@@ -11,6 +11,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Fuzz tests for the socket stream, JSON events, `-extra-labels` and the remote write encoder, run in CI and with
   `make fuzz`.
 
+### Changed
+
+- The image runs as UID:GID `1010:1010` instead of `65532:65532`; set another one with
+  `--build-arg UID=... --build-arg GID=...`. A named volume created by an older image on the socket directory stays
+  owned by `65532` and the new image cannot create its socket there: recreate the volume.
+
 ## [1.4.0] - 2026-12-01
 
 First release on GitHub.

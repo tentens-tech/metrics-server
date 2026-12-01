@@ -62,7 +62,7 @@ docker run --rm -i -v metrics-socket:/run/metrics-server alpine/socat \
 curl -s localhost:9099/metrics | grep smoke
 ```
 
-The image is based on distroless, runs as the unprivileged user `65532` and works with a read-only root filesystem.
+The image is based on distroless, runs as the unprivileged user `1010:1010` (`--build-arg UID=... GID=...` to change it) and works with a read-only root filesystem.
 The default socket is `/run/metrics-server/metric-server.sock`.
 
 ### Kubernetes sidecar

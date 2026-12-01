@@ -116,7 +116,7 @@ They expose all metrics the application sends.
 2. **Verify Images**: Verify the cosign signature and pin images by digest
 3. **Network Policies**: Restrict access to the metrics port
 4. **Least Privilege**: Run as non-root with `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false` and dropped capabilities
-   (the published image already runs as UID `65532`)
+   (the published image already runs as UID `1010`)
 
 ### For Contributors
 
