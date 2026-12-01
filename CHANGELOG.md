@@ -6,6 +6,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-01
+
+First release on GitHub.
+
 ### Added
 
 - Push-mode: periodic push to vmagent `/api/v1/import/prometheus` with a final flush on shutdown.
@@ -70,3 +74,6 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Events written right before `SIGTERM` could be lost in push-mode, because the final push ran before the queued
   events were processed.
 - `-metric-clean-up` removed expired series only when a new event arrived; it now runs on its own timer.
+
+[Unreleased]: https://github.com/tentens-tech/metrics-server/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/tentens-tech/metrics-server/releases/tag/v1.4.0
