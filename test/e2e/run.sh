@@ -103,6 +103,7 @@ volume_files() { docker run --rm -v "$CUR-vol:/v:ro" --entrypoint ls "$TIMG" /v;
 # shares the volume and the network namespace with it. Sets $CUR.
 start() {
   CUR=$RUN-$1; shift
+  LAST_RE=  # a failure report shows the metric of this server only
   local args=()
   [ "${1:-}" = -- ] && { shift; args=("$@"); }
   docker volume create "$CUR-vol" >/dev/null
@@ -552,16 +553,19 @@ suite_prometheus() {
   send $sock '{"name":"e2e_rw_total","labels":{"job":"cron"},"op":"inc","value":3}'
   send $sock '{"name":"e2e_rw_gauge","labels":{"job":"cron"},"op":"set","value":-3.5}'
   send $sock '{"name":"e2e_rw_hist","labels":{"job":"cron"},"op":"obs","bucket_custom":[1,10,100],"value":5}'
-  send $sock '{"name":"e2e_rw_hist","labels":{"job":"cron"},"op":"obs","value":50}'
+  # both carry the buckets: either event may create the histogram
+  send $sock '{"name":"e2e_rw_hist","labels":{"job":"cron"},"op":"obs","bucket_custom":[1,10,100],"value":50}'
   waitcheck "counter arrives with its deltas summed and the extra labels" 20 \
     pval 'e2e_rw_total{env="e2e",job="cron"}' 5
   waitcheck "gauge arrives" 10 pval 'e2e_rw_gauge{env="e2e",job="cron"}' -3.5
-  waitcheck "histogram bucket le=1" 10 pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="1"}' 0
+  # every send is its own connection, so the observations can land in
+  # different pushes: wait for both before checking the buckets
+  waitcheck "histogram count" 10 pval 'e2e_rw_hist_count{env="e2e",job="cron"}' 2
+  check "histogram bucket le=1" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="1"}' 0
   check "histogram bucket le=10" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="10"}' 1
   check "histogram bucket le=100" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="100"}' 2
   check "histogram bucket le=+Inf" pval 'e2e_rw_hist_bucket{env="e2e",job="cron",le="+Inf"}' 2
   check "histogram sum" pval 'e2e_rw_hist_sum{env="e2e",job="cron"}' 55
-  check "histogram count" pval 'e2e_rw_hist_count{env="e2e",job="cron"}' 2
   check "histogram_quantile works on the pushed buckets" pval 'histogram_quantile(0.5, e2e_rw_hist_bucket)' 10
   check "exactly 4 bucket series" eval "pq 'count(e2e_rw_hist_bucket)' | grep -F '\"4\"]'"
   waitcheck "self-metrics arrive" 10 pnonempty 'metrics_server_vmagent_push_total{result="success"} > 0'
