@@ -10,3 +10,6 @@ https://api.securityscorecards.dev/.*
 https://scorecard.dev/.*
 # Registry pages need a registry client
 https://ghcr.io/.*
+# Release and compare links of CHANGELOG exist only after the tag is pushed
+https://github.com/tentens-tech/metrics-server/releases/tag/.*
+https://github.com/tentens-tech/metrics-server/compare/.*
