@@ -124,6 +124,18 @@ make test
 go test -race -v ./pkg/processor/...
 ```
 
+### Fuzz Tests
+
+Fuzz tests cover the input that clients control: the socket byte stream, the JSON events,
+`-extra-labels` and the remote write encoding. CI runs each one for 30 seconds:
+
+```bash
+make fuzz                 # every fuzz test, 30s each
+make fuzz FUZZTIME=5m     # longer
+```
+
+A failing input is saved under `testdata/fuzz/` of the package; commit it with the fix so it stays a regression test.
+
 ### End-to-end Tests
 
 The e2e tests run the real image in Docker the way it runs in production (read-only root filesystem, non-root user, no capabilities):

@@ -412,6 +412,7 @@ and minute; the counter counts every event.
 
 ```sh
 make test        # unit tests with the race detector
+make fuzz        # fuzz tests, 30s each
 make lint        # golangci-lint
 make vuln        # govulncheck
 make e2e         # end-to-end tests in Docker (needs Docker)
