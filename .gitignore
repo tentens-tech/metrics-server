@@ -1,2 +1,11 @@
 .idea/
 metric-server.sock
+*.sock
+
+# Build and test output
+/metrics-server
+bin/
+dist/
+coverage.out
+junit.xml
+test/e2e/.logs/

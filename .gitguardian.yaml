@@ -1,0 +1,4 @@
+# Paths to ignore (test files and e2e fixtures with mock credentials)
+paths-ignore:
+  - "**/*_test.go"
+  - "test/e2e/**"

@@ -1,7 +1,7 @@
 package main
 
 import (
-	"metrics-server/pkg/processor"
+	"github.com/tentens-tech/metrics-server/pkg/processor"
 )
 
 func main() {

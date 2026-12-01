@@ -1,0 +1,10 @@
+# Build outputs and local files that aren't needed to build the image.
+.git
+.github
+.idea/
+.vscode/
+metrics-server
+coverage.out
+*.sock
+test/e2e/.logs/
+dist/
