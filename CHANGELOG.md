@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-01
+
 ### Added
 
 - Fuzz tests for the socket stream, JSON events, `-extra-labels` and the remote write encoder, run in CI and with
@@ -86,5 +88,6 @@ First release on GitHub.
   events were processed.
 - `-metric-clean-up` removed expired series only when a new event arrived; it now runs on its own timer.
 
-[Unreleased]: https://github.com/tentens-tech/metrics-server/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/tentens-tech/metrics-server/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/tentens-tech/metrics-server/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/tentens-tech/metrics-server/releases/tag/v1.4.0
