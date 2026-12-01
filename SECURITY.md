@@ -47,12 +47,12 @@ using keyless signing (Sigstore, GitHub OIDC identity), so there is no key to ma
 ### Image signature
 
 ```sh
-cosign verify ghcr.io/tentens-tech/metrics-server:v1.4.0 \
+cosign verify ghcr.io/tentens-tech/metrics-server:v1.4.1 \
   --certificate-identity-regexp '^https://github.com/tentens-tech/metrics-server/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Replace `v1.4.0` with the tag you run. For reproducible deployments, pin the image by digest
+Replace `v1.4.1` with the tag you run. For reproducible deployments, pin the image by digest
 (`ghcr.io/tentens-tech/metrics-server@sha256:...`).
 
 ### Build provenance
@@ -60,8 +60,8 @@ Replace `v1.4.0` with the tag you run. For reproducible deployments, pin the ima
 Images and release binaries have a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify oci://ghcr.io/tentens-tech/metrics-server:v1.4.0 --repo tentens-tech/metrics-server
-gh attestation verify metrics-server_v1.4.0_linux_amd64.tar.gz --repo tentens-tech/metrics-server
+gh attestation verify oci://ghcr.io/tentens-tech/metrics-server:v1.4.1 --repo tentens-tech/metrics-server
+gh attestation verify metrics-server_v1.4.1_linux_amd64.tar.gz --repo tentens-tech/metrics-server
 ```
 
 The images also carry the BuildKit provenance attestation (`mode=max`).
@@ -71,7 +71,7 @@ The images also carry the BuildKit provenance attestation (`mode=max`).
 Images are published with an SPDX SBOM attached as an OCI attestation. Inspect it with:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/tentens-tech/metrics-server:v1.4.0 \
+docker buildx imagetools inspect ghcr.io/tentens-tech/metrics-server:v1.4.1 \
   --format '{{ json .SBOM }}'
 ```
 
