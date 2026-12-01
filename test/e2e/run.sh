@@ -107,7 +107,7 @@ start() {
   [ "${1:-}" = -- ] && { shift; args=("$@"); }
   docker volume create "$CUR-vol" >/dev/null
   # The server goes first: an empty named volume takes the ownership of the
-  # image directory (uid 65532) the first time it is mounted.
+  # image directory (uid 1010) the first time it is mounted.
   docker run -d --name "$CUR" --network "$NET" --label e2e.run="$RUN" \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v "$CUR-vol:/run/metrics-server" \
@@ -142,7 +142,7 @@ cleanup() {
 
 suite_image() {
   start image
-  check "runs as uid 65532" eval "[ \"\$(docker inspect -f '{{.Config.User}}' $IMG)\" = 65532:65532 ]"
+  check "runs as uid 1010" eval "[ \"\$(docker inspect -f '{{.Config.User}}' $IMG)\" = 1010:1010 ]"
   check "OCI source label" eval "docker inspect -f '{{index .Config.Labels \"org.opencontainers.image.source\"}}' $IMG | grep -x https://github.com/tentens-tech/metrics-server"
   check "OCI license label" eval "docker inspect -f '{{index .Config.Labels \"org.opencontainers.image.licenses\"}}' $IMG | grep -x Apache-2.0"
   check "no shell in the image" eval "! docker run --rm --entrypoint /bin/sh $IMG -c true"
@@ -150,7 +150,7 @@ suite_image() {
   waitcheck "default socket is created with -read-only and -cap-drop ALL" 15 \
     eval 'volume_files | grep -x metric-server.sock'
   check "volume is owned by the non-root user" eval \
-    "[ \"\$(docker run --rm -v $CUR-vol:/v:ro --entrypoint stat $TIMG -c %u /v)\" = 65532 ]"
+    "[ \"\$(docker run --rm -v $CUR-vol:/v:ro --entrypoint stat $TIMG -c %u /v)\" = 1010 ]"
   check "container is running" running
   finish
 

@@ -30,12 +30,23 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # application container (a named volume or emptyDir inherits this ownership).
 RUN mkdir -p /out/run/metrics-server
 
-# distroless/static: no shell, no package manager, only CA certificates, tzdata
-# and a nonroot user (65532). The binary is static (CGO_ENABLED=0), so nothing
-# else is needed at runtime.
+# The image runs as UID:GID 1010:1010 (override with --build-arg UID=... GID=...).
+# distroless has no useradd, so the passwd and group files of the final image
+# are written here: root and the app user, both without a login shell.
+ARG UID=1010
+ARG GID=1010
+RUN mkdir -p /out/etc && \
+    printf 'root:x:0:0:root:/root:/sbin/nologin\nappuser:x:%s:%s:appuser:/nonexistent:/sbin/nologin\n' "${UID}" "${GID}" > /out/etc/passwd && \
+    printf 'root:x:0:\nappuser:x:%s:\n' "${GID}" > /out/etc/group
+
+# distroless/static: no shell, no package manager, only CA certificates and
+# tzdata. The binary is static (CGO_ENABLED=0), so nothing else is needed at
+# runtime.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 ARG VERSION=""
+ARG UID=1010
+ARG GID=1010
 LABEL org.opencontainers.image.title="metrics-server" \
       org.opencontainers.image.description="Sidecar that turns newline-delimited JSON metrics from Unix domain sockets into Prometheus metrics (pull, or push to vmagent, Prometheus remote write or Pushgateway)" \
       org.opencontainers.image.source="https://github.com/tentens-tech/metrics-server" \
@@ -46,11 +57,12 @@ LABEL org.opencontainers.image.title="metrics-server" \
 # The binary is root-owned and read-only. The image works with a read-only root
 # filesystem: the only writable path needed is the socket directory below.
 COPY --from=builder --chown=0:0 --chmod=0555 /out/metrics-server /usr/local/bin/metrics-server
-COPY --from=builder --chown=65532:65532 --chmod=0755 /out/run/metrics-server /run/metrics-server
+COPY --from=builder --chown=0:0 --chmod=0644 /out/etc/passwd /out/etc/group /etc/
+COPY --from=builder --chown=${UID}:${GID} --chmod=0755 /out/run/metrics-server /run/metrics-server
 
 # The default -uds is ./metric-server.sock, i.e. /run/metrics-server/metric-server.sock.
 WORKDIR /run/metrics-server
 EXPOSE 9099
 # Numeric user so that Kubernetes runAsNonRoot can verify it.
-USER 65532:65532
+USER ${UID}:${GID}
 ENTRYPOINT ["/usr/local/bin/metrics-server"]
