@@ -163,7 +163,7 @@ Multi-arch images (linux/amd64, linux/arm64) are published to the GitHub Contain
 
 ```sh
 docker pull ghcr.io/tentens-tech/metrics-server:latest   # latest release
-docker pull ghcr.io/tentens-tech/metrics-server:v1.0.0   # a specific release
+docker pull ghcr.io/tentens-tech/metrics-server:v1.4.0   # a specific release
 ```
 
 Images are signed with cosign and carry an SBOM and a provenance attestation,
@@ -175,7 +175,7 @@ Binaries for linux/amd64 and linux/arm64 and their `checksums.txt` are attached 
 [GitHub release](https://github.com/tentens-tech/metrics-server/releases):
 
 ```sh
-VERSION=v1.0.0
+VERSION=v1.4.0
 curl -fsSLO "https://github.com/tentens-tech/metrics-server/releases/download/${VERSION}/metrics-server_${VERSION}_linux_amd64.tar.gz"
 tar xzf "metrics-server_${VERSION}_linux_amd64.tar.gz" metrics-server
 ```
