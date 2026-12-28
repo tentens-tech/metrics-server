@@ -109,7 +109,7 @@ jobs:
           check-latest: true
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.15.0
           # Show only new issues on PRs
@@ -219,7 +219,7 @@ jobs:
           retention-days: 30
 
       - name: Test Report
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         # Forks don't get checks: write
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
@@ -230,7 +230,7 @@ jobs:
 
       # Tokenless-safe: forks and repositories without CODECOV_TOKEN never fail the build
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ./coverage.out
           fail_ci_if_error: false
